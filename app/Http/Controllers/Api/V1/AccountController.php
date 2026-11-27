@@ -21,8 +21,19 @@ class AccountController extends Controller
      */
     public function index(Request $request)
     {
-        // $accounts = $this->accountService->getAccounts($request->user()->id);
-        $accounts = $this->accountService->getAccounts();
+        $workspaceWide = $request->boolean('workspace_wide');
+        $accounts = $this->accountService->getAccounts(null, $workspaceWide);
+
+        if ($workspaceWide) {
+            $authId = (int) $request->user()->id;
+            $accounts->transform(function ($account) use ($authId) {
+                if ((int) $account->user_id !== $authId) {
+                    $account->balance = 0;
+                }
+                return $account;
+            });
+        }
+
         return response()->json($accounts);
     }
 
