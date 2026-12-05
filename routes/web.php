@@ -3,7 +3,7 @@
 use Illuminate\Support\Facades\Route;
 use Barryvdh\DomPDF\Facade\Pdf;
 
-echo "Current Environment: " . app()->environment() . "\n";
+echo "GGCurrent Environment: " . app()->environment() . "\n";
 die;
 Route::get('/', function () {
     if (auth()->check()) {
