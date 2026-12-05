@@ -72,8 +72,8 @@ jobs:
               systemctl reload "$PHP_FPM_SERVICE"
               systemctl reload nginx
             else
-              sudo systemctl reload "$PHP_FPM_SERVICE"
-              sudo systemctl reload nginx
+              sudo -n systemctl reload "$PHP_FPM_SERVICE"
+              sudo -n systemctl reload nginx
             fi
 
             # 8. Exit maintenance mode
