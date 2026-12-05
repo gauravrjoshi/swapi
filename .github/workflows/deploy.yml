@@ -49,7 +49,10 @@ jobs:
 
             # 3. Install PHP & frontend dependencies and build Vite assets
             COMPOSER_ALLOW_SUPERUSER=1 "$PHP_BIN" $(which composer) install --no-dev --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-req=ext-redis
-            npm ci
+            if [ ! -d node_modules/@rollup/rollup-linux-x64-gnu ]; then
+              rm -rf node_modules
+            fi
+            npm install --no-package-lock --no-audit --no-fund
             npm run build
 
             # 4. Publish Livewire static assets (prevents /livewire-*/livewire.min.js 404 on Nginx)
