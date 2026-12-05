@@ -27,3 +27,4 @@ boost.json
 .ai
 database/backups
 storage
+public/vendor/
