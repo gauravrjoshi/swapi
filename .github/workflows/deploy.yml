@@ -68,13 +68,18 @@ jobs:
 
             # 7. Fix file permissions if deployed as root, then reload PHP-FPM & Nginx
             if [ "$(id -u)" -eq 0 ]; then
+              echo "==> Fixing ownership for ${SITE_USER}..."
               chown -R "${SITE_USER}:${SITE_USER}" storage bootstrap/cache public/build public/vendor
-              systemctl reload "$PHP_FPM_SERVICE"
-              systemctl reload nginx
+              echo "==> Reloading ${PHP_FPM_SERVICE} and nginx..."
+              systemctl reload "$PHP_FPM_SERVICE" 2>&1
+              systemctl reload nginx 2>&1
             else
-              sudo -n systemctl reload "$PHP_FPM_SERVICE"
-              sudo -n systemctl reload nginx
+              echo "==> Reloading ${PHP_FPM_SERVICE} and nginx via sudo..."
+              sudo -n systemctl reload "$PHP_FPM_SERVICE" 2>&1
+              sudo -n systemctl reload nginx 2>&1
             fi
 
             # 8. Exit maintenance mode
+            echo "==> Bringing application live..."
             "$PHP_BIN" artisan up
+            echo "==> Deployment completed successfully!"
