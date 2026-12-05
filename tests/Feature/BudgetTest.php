@@ -8,6 +8,7 @@ use App\Models\Account;
 use App\Models\Transaction;
 use App\Services\NotificationService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Livewire\Volt\Volt;
 use Tests\TestCase;
 use Laravel\Sanctum\Sanctum;
 
@@ -263,5 +264,87 @@ class BudgetTest extends TestCase
             'tag_id' => -1,
             'type' => 'debit',
         ]);
+    }
+
+    public function test_budgets_web_page_renders_ledger_table_with_filters_and_modal_crud()
+    {
+        $user = User::factory()->create(['name' => 'Gaurav']);
+        $account = Account::create([
+            'name' => 'HDFC',
+            'balance' => 50000,
+            'user_id' => $user->id,
+            'account_type' => 'bank',
+        ]);
+
+        Budget::create([
+            'user_id' => $user->id,
+            'tag' => 'Dining Out',
+            'amount' => 1000,
+        ]);
+
+        Budget::create([
+            'user_id' => $user->id,
+            'tag' => 'Groceries',
+            'amount' => 2000,
+        ]);
+
+        Transaction::create([
+            'date' => now()->toDateString(),
+            'time' => '13:00:00',
+            'transaction_details' => 'Dinner',
+            'account' => 'HDFC',
+            'amount' => 1200,
+            'tag' => 'Dining Out',
+            'user_id' => $user->id,
+            'type' => 'debit',
+            'account_id' => $account->id,
+        ]);
+
+        $this->actingAs($user)
+            ->get('/budgets')
+            ->assertOk()
+            ->assertSee('Budgets Overview')
+            ->assertSee('Dining Out')
+            ->assertSee('Groceries')
+            ->assertSee('Exceeded')
+            ->assertSee('On Track')
+            ->assertSee('1 txn this month');
+
+        // Test Livewire Volt filtering, modal create, edit, and delete
+        $this->actingAs($user);
+
+        Volt::test('budget-management-component')
+            ->set('statusFilter', 'exceeded')
+            ->assertSee('Dining Out')
+            ->assertDontSee('Groceries')
+            ->call('resetFilters')
+            ->assertSee('Groceries')
+            ->call('openCreateModal')
+            ->assertSet('showBudgetModal', true)
+            ->set('tag', 'Travel')
+            ->set('amount', 5000)
+            ->call('createBudget')
+            ->assertSet('showBudgetModal', false)
+            ->assertSee('Travel');
+
+        $travelBudget = Budget::where('tag', 'Travel')->firstOrFail();
+        $this->assertEquals(5000.00, (float) $travelBudget->amount);
+
+        Volt::test('budget-management-component')
+            ->call('editBudget', $travelBudget->id)
+            ->assertSet('showBudgetModal', true)
+            ->set('editAmount', 7500)
+            ->call('updateBudget')
+            ->assertSet('showBudgetModal', false);
+
+        $this->assertEquals(7500.00, (float) $travelBudget->fresh()->amount);
+
+        Volt::test('budget-management-component')
+            ->call('confirmDelete', $travelBudget->id)
+            ->assertSet('confirmingDeleteId', $travelBudget->id)
+            ->call('deleteBudget')
+            ->assertSet('confirmingDeleteId', null);
+
+        $this->assertDatabaseMissing('budgets', ['id' => $travelBudget->id]);
     }
 }

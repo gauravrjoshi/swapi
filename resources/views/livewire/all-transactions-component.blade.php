@@ -1,7 +1,10 @@
 <?php
 
 use Livewire\Volt\Component;
+use App\Models\PersonalSubscription;
+use App\Models\RecurringBill;
 use App\Models\Transaction;
+use Carbon\Carbon;
 use Livewire\WithPagination;
 use Livewire\Attributes\Url;
 
@@ -26,6 +29,17 @@ new class extends Component {
     public $selectedTransactions = [];
     public $selectAll = false;
     public $confirmingBulkDeletion = false;
+
+    // Make Recurring Modal State
+    public $showMakeRecurringModal = false;
+    public $recurringTxId = null;
+    public $recurringTxDate = '';
+    public $recurringName = '';
+    public $recurringKind = 'bill'; // subscription | bill | income
+    public $recurringAmount = '';
+    public $recurringFrequency = 'monthly'; // daily | weekly | monthly | yearly
+    public $recurringNextDate = '';
+    public $recurringIsActive = true;
 
     public function resetSelection()
     {
@@ -165,8 +179,117 @@ new class extends Component {
         session()->flash('message', "{$count} transactions deleted successfully.");
     }
 
+    protected function computeUpcomingDate(string $baseDate, string $frequency): string
+    {
+        $today = Carbon::today();
+        $date = Carbon::parse($baseDate)->startOfDay();
+
+        $step = function (Carbon $d) use ($frequency): Carbon {
+            return match ($frequency) {
+                'daily' => $d->addDay(),
+                'weekly' => $d->addWeek(),
+                'yearly' => $d->addYearNoOverflow(),
+                default => $d->addMonthNoOverflow(),
+            };
+        };
+
+        // Advance at least one cycle, and keep advancing if marking an older transaction
+        $date = $step($date);
+        $guard = 0;
+        while ($date->lt($today) && $guard < 400) {
+            $date = $step($date);
+            $guard++;
+        }
+
+        return $date->toDateString();
+    }
+
+    public function updatedRecurringFrequency($value)
+    {
+        if ($this->showMakeRecurringModal && $this->recurringTxDate) {
+            $this->recurringNextDate = $this->computeUpcomingDate($this->recurringTxDate, $value);
+        }
+    }
+
+    public function openMakeRecurringModal($id)
+    {
+        $tx = Transaction::findOrFail($id);
+        if ($tx->type === 'transfer') {
+            return;
+        }
+
+        $this->resetValidation();
+        $this->recurringTxId = $tx->id;
+        $this->recurringTxDate = $tx->date->format('Y-m-d');
+        $this->recurringName = trim((string) ($tx->description ?: $tx->transaction_details ?: 'Recurring Item'));
+        $this->recurringKind = $tx->type === 'credit' ? 'income' : 'bill';
+        $this->recurringAmount = $tx->amount;
+        $this->recurringFrequency = 'monthly';
+        $this->recurringNextDate = $this->computeUpcomingDate($this->recurringTxDate, 'monthly');
+        $this->recurringIsActive = true;
+        $this->showMakeRecurringModal = true;
+    }
+
+    public function closeMakeRecurringModal()
+    {
+        $this->resetValidation();
+        $this->showMakeRecurringModal = false;
+        $this->recurringTxId = null;
+    }
+
+    public function saveMakeRecurring()
+    {
+        $this->validate([
+            'recurringName' => 'required|string|max:255',
+            'recurringKind' => 'required|in:subscription,bill,income',
+            'recurringAmount' => 'required|numeric|min:0.01',
+            'recurringFrequency' => 'required|in:daily,weekly,monthly,yearly',
+            'recurringNextDate' => 'required|date|after_or_equal:today',
+        ], [], [
+            'recurringName' => 'name',
+            'recurringKind' => 'type',
+            'recurringAmount' => 'amount',
+            'recurringFrequency' => 'cycle',
+            'recurringNextDate' => 'next due date',
+        ]);
+
+        if ($this->recurringKind === 'subscription') {
+            PersonalSubscription::create([
+                'user_id' => auth()->id(),
+                'name' => $this->recurringName,
+                'amount' => $this->recurringAmount,
+                'billing_cycle' => $this->recurringFrequency,
+                'next_renewal_date' => $this->recurringNextDate,
+                'is_active' => $this->recurringIsActive,
+            ]);
+        } else {
+            RecurringBill::create([
+                'user_id' => auth()->id(),
+                'name' => $this->recurringName,
+                'amount' => $this->recurringAmount,
+                'type' => $this->recurringKind === 'income' ? 'income' : 'expense',
+                'frequency' => $this->recurringFrequency,
+                'next_due_date' => $this->recurringNextDate,
+                'is_active' => $this->recurringIsActive,
+            ]);
+        }
+
+        $name = $this->recurringName;
+        $freq = $this->recurringFrequency;
+        $this->closeMakeRecurringModal();
+        session()->flash('message', "Marked \"{$name}\" as {$freq} recurring.");
+    }
+
     public function with(App\Services\TransactionService $service)
     {
+        $recurringNames = PersonalSubscription::pluck('name')
+            ->concat(RecurringBill::pluck('name'))
+            ->map(fn ($n) => mb_strtolower(trim((string) $n)))
+            ->filter()
+            ->unique()
+            ->flip()
+            ->all();
+
         return [
             'transactions' => $service->getTransactions(auth()->id(), [
                 'search' => $this->search,
@@ -180,6 +303,7 @@ new class extends Component {
             'users' => \App\Models\User::all(),
             'accounts' => \App\Models\Account::orderBy('name')->get(),
             'tags' => app(App\Services\TagService::class)->getTags(auth()->id()),
+            'recurringNames' => $recurringNames,
         ];
     }
 };
@@ -331,10 +455,24 @@ new class extends Component {
                                 </p>
                             </td>
                             <td class="px-6 py-5">
-                                <div class="flex items-center gap-2">
+                                @php
+                                    $txLabel = $tx->description ?? ($tx->transaction_details ?? 'Unspecified');
+                                    $isTrackedRecurring = $tx->type !== 'transfer' && isset($recurringNames[mb_strtolower(trim((string) $txLabel))]);
+                                @endphp
+                                <div class="flex flex-wrap items-center gap-2">
                                     <p class="text-sm font-bold text-slate-800">
-                                        {{ $tx->description ?? ($tx->transaction_details ?? 'Unspecified') }}
+                                        {{ $txLabel }}
                                     </p>
+                                    @if($isTrackedRecurring)
+                                        <a href="/recurring"
+                                            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-purple-50 text-purple-600 hover:bg-purple-600 hover:text-white border border-purple-200/60 transition-all text-[10px] font-black uppercase tracking-wider shrink-0"
+                                            title="Tracked in Recurring">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                                            </svg>
+                                            Recurring
+                                        </a>
+                                    @endif
                                     @if($tx->hasMedia('receipt'))
                                         <a href="{{ route('transactions.receipt', $tx->id) }}" target="_blank"
                                             class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-orange-50 text-[#ed760e] hover:bg-[#ed760e] hover:text-white border border-orange-200/60 transition-all text-[10px] font-black uppercase tracking-wider shrink-0 shadow-2xs"
@@ -405,6 +543,17 @@ new class extends Component {
                             <td class="px-6 py-5 text-right whitespace-nowrap">
                                 <div
                                     class="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-all">
+                                    @if($tx->type !== 'transfer')
+                                        <button type="button" wire:click="openMakeRecurringModal({{ $tx->id }})"
+                                            class="p-2 text-slate-400 hover:text-purple-600 hover:bg-white rounded-xl transition-all shadow-sm"
+                                            title="Make Recurring">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none"
+                                                viewBox="0 0 24 24" stroke="currentColor">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                    d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                                            </svg>
+                                        </button>
+                                    @endif
                                     @if($tx->canBeManagedBy(auth()->id()))
                                         <button
                                             @click="showNewEntryModal = true; $dispatch('edit-transaction', { id: {{ $tx->id }} })"
@@ -565,6 +714,95 @@ new class extends Component {
                 class="text-xs font-bold text-slate-400 hover:text-white transition-all active:scale-95">
                 Clear
             </button>
+        </div>
+    @endif
+
+    <!-- Make Recurring Modal -->
+    @if($showMakeRecurringModal)
+        <div class="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm"
+            role="dialog" aria-modal="true" wire:click.self="closeMakeRecurringModal" @keydown.escape.window="$wire.closeMakeRecurringModal()">
+            <div class="bg-white rounded-3xl shadow-2xl border border-slate-100 max-w-md w-full overflow-hidden">
+                <div class="p-6 text-white flex items-start justify-between gap-4"
+                    style="background: linear-gradient(to bottom right, #4f46e5, #6366f1);">
+                    <div>
+                        <h3 class="text-lg font-bold">Make Recurring</h3>
+                        <p class="text-xs text-indigo-100 mt-1">Turn this transaction into a scheduled recurring item</p>
+                    </div>
+                    <button type="button" wire:click="closeMakeRecurringModal"
+                        class="p-1.5 rounded-xl text-indigo-100 hover:text-white hover:bg-white/15 transition-all">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+
+                <form wire:submit="saveMakeRecurring" class="p-6 space-y-4">
+                    <div class="space-y-1.5">
+                        <label class="text-xs font-bold text-slate-500 uppercase ml-1">Item Name</label>
+                        <input type="text" wire:model="recurringName"
+                            class="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all font-semibold text-slate-800"
+                            placeholder="e.g. Netflix, Home Rent, Salary">
+                        @error('recurringName') <span class="text-xs text-rose-500 font-semibold pl-1 block">{{ $message }}</span> @enderror
+                    </div>
+
+                    <div class="space-y-1.5">
+                        <label class="text-xs font-bold text-slate-500 uppercase ml-1">Type</label>
+                        <select wire:model="recurringKind"
+                            class="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all font-semibold text-slate-800">
+                            <option value="subscription">Subscription (Auto-Debit / Membership)</option>
+                            <option value="bill">Recurring Bill (Expense / EMI / Rent)</option>
+                            <option value="income">Recurring Income (Salary / Credit)</option>
+                        </select>
+                        @error('recurringKind') <span class="text-xs text-rose-500 font-semibold pl-1 block">{{ $message }}</span> @enderror
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div class="space-y-1.5">
+                            <label class="text-xs font-bold text-slate-500 uppercase ml-1">Amount (₹)</label>
+                            <input type="number" step="0.01" min="0.01" wire:model="recurringAmount"
+                                class="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all font-semibold text-slate-900 tabular-nums">
+                            @error('recurringAmount') <span class="text-xs text-rose-500 font-semibold pl-1 block">{{ $message }}</span> @enderror
+                        </div>
+
+                        <div class="space-y-1.5">
+                            <label class="text-xs font-bold text-slate-500 uppercase ml-1">Cycle</label>
+                            <select wire:model.live="recurringFrequency"
+                                class="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all font-semibold text-slate-800">
+                                <option value="daily">Daily</option>
+                                <option value="weekly">Weekly</option>
+                                <option value="monthly">Monthly</option>
+                                <option value="yearly">Yearly</option>
+                            </select>
+                            @error('recurringFrequency') <span class="text-xs text-rose-500 font-semibold pl-1 block">{{ $message }}</span> @enderror
+                        </div>
+                    </div>
+
+                    <div class="space-y-1.5">
+                        <label class="text-xs font-bold text-slate-500 uppercase ml-1">Next Due / Renewal Date</label>
+                        <input type="date" wire:model="recurringNextDate"
+                            class="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all font-semibold text-slate-800">
+                        @error('recurringNextDate') <span class="text-xs text-rose-500 font-semibold pl-1 block">{{ $message }}</span> @enderror
+                    </div>
+
+                    <div class="flex items-center gap-2.5 pt-1">
+                        <input type="checkbox" wire:model="recurringIsActive" id="txRecurringActive"
+                            class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4">
+                        <label for="txRecurringActive" class="text-sm font-bold text-slate-600 select-none cursor-pointer">Active (Send reminders)</label>
+                    </div>
+
+                    <div class="flex gap-2.5 pt-2">
+                        <button type="button" wire:click="closeMakeRecurringModal"
+                            class="px-5 py-3 bg-slate-100 border border-slate-200 text-slate-600 rounded-xl font-bold hover:bg-slate-200 transition-all">
+                            Cancel
+                        </button>
+                        <button type="submit" wire:loading.attr="disabled"
+                            class="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100 disabled:opacity-60">
+                            <span wire:loading.remove wire:target="saveMakeRecurring">Save Recurring</span>
+                            <span wire:loading wire:target="saveMakeRecurring">Saving...</span>
+                        </button>
+                    </div>
+                </form>
+            </div>
         </div>
     @endif
 

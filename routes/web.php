@@ -116,12 +116,16 @@ Route::middleware(['auth'])->group(function () {
         return view('budget_management_page');
     });
 
+    Route::get('/recurring', function () {
+        return view('recurring_page');
+    });
+
     Route::get('/subscriptions', function () {
-        return view('subscriptions_page');
+        return redirect('/recurring?filterTab=subscription');
     });
 
     Route::get('/recurring-bills', function () {
-        return view('recurring_bills_page');
+        return redirect('/recurring?filterTab=bill');
     });
 
     Route::get('/notifications', function () {
