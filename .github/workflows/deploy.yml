@@ -48,7 +48,7 @@ jobs:
             git reset --hard origin/main
 
             # 3. Install PHP & frontend dependencies and build Vite assets
-            COMPOSER_ALLOW_SUPERUSER=1 "$PHP_BIN" $(which composer) install --no-dev --no-interaction --prefer-dist --optimize-autoloader
+            COMPOSER_ALLOW_SUPERUSER=1 "$PHP_BIN" $(which composer) install --no-dev --no-interaction --prefer-dist --optimize-autoloader --ignore-platform-req=ext-redis
             npm ci
             npm run build
 
