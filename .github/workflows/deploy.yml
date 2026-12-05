@@ -1,0 +1,76 @@
+name: Deploy to Production VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: SSH & Laravel Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy Laravel App to CloudPanel VPS via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          PROJECT_DIR: /home/statelyworld-swapi/htdocs/swapi.statelyworld.com/public
+          SITE_USER: statelyworld-swapi
+          PHP_VERSION: "8.3"
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_PASSPHRASE }}
+          port: 22
+          envs: PROJECT_DIR,SITE_USER,PHP_VERSION
+          script_stop: true
+          script: |
+            set -e
+            cd "$PROJECT_DIR"
+
+            PHP_BIN="/usr/bin/php${PHP_VERSION}"
+            PHP_FPM_SERVICE="php${PHP_VERSION}-fpm"
+
+            # Always bring the app back up even if a deployment step fails
+            trap '"$PHP_BIN" artisan up || true' EXIT
+
+            # 1. Enable maintenance mode
+            "$PHP_BIN" artisan down --refresh=15 || true
+
+            # 2. Pull latest code from main
+            git pull origin main
+
+            # 3. Install PHP & frontend dependencies and build Vite assets
+            COMPOSER_ALLOW_SUPERUSER=1 "$PHP_BIN" $(which composer) install --no-dev --no-interaction --prefer-dist --optimize-autoloader
+            npm ci
+            npm run build
+
+            # 4. Publish Livewire static assets (prevents /livewire-*/livewire.min.js 404 on Nginx)
+            "$PHP_BIN" artisan vendor:publish --force --tag=livewire:assets
+
+            # 5. Run database migrations (only applies new migrations; never wipes data)
+            "$PHP_BIN" artisan migrate --force
+
+            # 6. Refresh Laravel caches & gracefully restart queue workers
+            "$PHP_BIN" artisan optimize:clear
+            "$PHP_BIN" artisan optimize
+            "$PHP_BIN" artisan queue:restart
+
+            # 7. Fix file permissions if deployed as root, then reload PHP-FPM & Nginx
+            if [ "$(id -u)" -eq 0 ]; then
+              chown -R "${SITE_USER}:${SITE_USER}" storage bootstrap/cache public/build public/vendor
+              systemctl reload "$PHP_FPM_SERVICE"
+              systemctl reload nginx
+            else
+              sudo systemctl reload "$PHP_FPM_SERVICE"
+              sudo systemctl reload nginx
+            fi
+
+            # 8. Exit maintenance mode
+            "$PHP_BIN" artisan up
