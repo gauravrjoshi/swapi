@@ -96,12 +96,18 @@ class DashboardService
         $debits = (float) $debitsQuery->sum('amount');
         $net = $credits - $debits;
 
-        // Total assets = general + savings
-        $totalGeneral = (float) $accounts->where('account_type', 'general')->sum('balance');
-        $totalSavings = (float) $accounts->where('account_type', 'savings')->sum('balance');
-        $totalAssets = $totalGeneral + $totalSavings;
+        // Liquid / Wallet balance = salary + general + cash
+        $totalSalary = (float) $accounts->where('account_type', 'salary')->sum('balance');
+        $totalCash = (float) $accounts->where('account_type', 'cash')->sum('balance');
+        $totalGeneralOnly = (float) $accounts->where('account_type', 'general')->sum('balance');
+        $totalGeneral = $totalSalary + $totalGeneralOnly + $totalCash;
 
+        $totalSavings = (float) $accounts->where('account_type', 'savings')->sum('balance');
+        $totalInvestment = (float) $accounts->where('account_type', 'investment')->sum('balance');
+
+        // Total assets = all non-liability accounts (salary, general, cash, savings, investment)
         $totalLiabilities = (float) $accounts->where('account_type', 'liability')->sum('balance');
+        $totalAssets = (float) $accounts->where('account_type', '!=', 'liability')->sum('balance');
         $netWorth = $totalAssets - $totalLiabilities;
 
         return [
@@ -109,7 +115,10 @@ class DashboardService
             'totalDebits' => $debits,
             'netProfit' => $net,
             'totalGeneral' => $totalGeneral,
+            'totalSalary' => $totalSalary,
+            'totalCash' => $totalCash,
             'totalSavings' => $totalSavings,
+            'totalInvestment' => $totalInvestment,
             'totalAssets' => $totalAssets,
             'totalLiabilities' => $totalLiabilities,
             'netWorth' => $netWorth,

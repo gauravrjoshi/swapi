@@ -11,6 +11,18 @@ class Account extends Model
 {
     use HasFactory, BelongsToUnid, SoftDeletes;
 
+    public const TYPES = [
+        'salary',
+        'general',
+        'savings',
+        'cash',
+        'investment',
+        'liability',
+    ];
+
+    public const LIQUID_TYPES = ['salary', 'general', 'cash'];
+    public const WEALTH_TYPES = ['savings', 'investment'];
+
     protected $fillable = [
         'name',
         'balance',
@@ -32,6 +44,11 @@ class Account extends Model
         return $this->user?->name;
     }
 
+    public function isSalary(): bool
+    {
+        return $this->account_type === 'salary';
+    }
+
     public function isGeneral(): bool
     {
         return $this->account_type === 'general';
@@ -42,9 +59,24 @@ class Account extends Model
         return $this->account_type === 'savings';
     }
 
+    public function isCash(): bool
+    {
+        return $this->account_type === 'cash';
+    }
+
+    public function isInvestment(): bool
+    {
+        return $this->account_type === 'investment';
+    }
+
     public function isLiability(): bool
     {
         return $this->account_type === 'liability';
+    }
+
+    public function isAsset(): bool
+    {
+        return !$this->isLiability();
     }
 
     public function user()

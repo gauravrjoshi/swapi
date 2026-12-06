@@ -51,7 +51,7 @@ class AccountController extends Controller
             'account_number' => 'nullable|string|max:255',
             'ifsc_code' => 'nullable|string|max:255',
             'branch_address' => 'nullable|string|max:1000',
-            'account_type' => 'nullable|string|in:savings,general,liability',
+            'account_type' => 'nullable|string|in:salary,general,savings,cash,investment,liability',
         ]);
 
         $validated['user_id'] = $request->user()->id;
@@ -92,7 +92,7 @@ class AccountController extends Controller
             'account_number' => 'nullable|string|max:255',
             'ifsc_code' => 'nullable|string|max:255',
             'branch_address' => 'nullable|string|max:1000',
-            'account_type' => 'nullable|string|in:savings,general,liability',
+            'account_type' => 'nullable|string|in:salary,general,savings,cash,investment,liability',
         ]);
 
         $account = $this->accountService->updateAccount($account, $validated);

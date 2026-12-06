@@ -59,7 +59,7 @@ new class extends Component
                         ->ignore($this->accountId),
                 ],
                 'balance'      => 'required|numeric',
-                'account_type' => 'required|in:general,savings,liability',
+                'account_type' => 'required|in:salary,general,savings,cash,investment,liability',
                 'bank_name'    => 'nullable|string|max:255',
                 'account_holder_name' => 'nullable|string|max:255',
                 'account_number'      => 'nullable|string|max:255',
@@ -92,7 +92,7 @@ new class extends Component
                         })),
                 ],
                 'initial_balance' => 'required|numeric',
-                'account_type'    => 'required|in:general,savings,liability',
+                'account_type'    => 'required|in:salary,general,savings,cash,investment,liability',
                 'bank_name'       => 'nullable|string|max:255',
                 'account_holder_name' => 'nullable|string|max:255',
                 'account_number'      => 'nullable|string|max:255',
@@ -164,8 +164,11 @@ new class extends Component
                     <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Account Type <span class="text-rose-500">*</span></label>
                     <select wire:model="account_type" required
                         class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-all text-sm font-semibold">
+                        <option value="salary">Salary</option>
                         <option value="general">General</option>
+                        <option value="cash">Cash / Wallet</option>
                         <option value="savings">Savings</option>
+                        <option value="investment">Investment</option>
                         <option value="liability">Liability (Owed)</option>
                     </select>
                     @error('account_type') <span class="text-[10px] text-rose-500 font-bold ml-1">{{ $message }}</span> @enderror
