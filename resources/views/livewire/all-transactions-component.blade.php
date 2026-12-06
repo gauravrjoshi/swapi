@@ -338,9 +338,9 @@ new class extends Component {
         </div>
     </header>
 
-    <div class="bg-white rounded-3xl shadow-xl border border-slate-100 overflow-hidden">
+    <div class="bg-white rounded-3xl shadow-xl border border-slate-100">
         <!-- Filters Bar -->
-        <div class="p-6 border-b border-slate-50 bg-slate-50/50 flex flex-col md:flex-row gap-4 items-center">
+        <div class="p-6 border-b border-slate-50 bg-slate-50/50 rounded-t-3xl flex flex-col md:flex-row gap-4 items-center">
             <div class="relative flex-1">
                 <span class="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400">
                     <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24"
@@ -350,7 +350,7 @@ new class extends Component {
                     </svg>
                 </span>
                 <input type="text" wire:model.live.debounce.300ms="search"
-                    placeholder="Search by description, tag or details..."
+                    placeholder="Search by description, category or details..."
                     class="w-full pl-12 pr-4 py-3 bg-white border border-slate-200 rounded-2xl text-sm focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all font-medium">
             </div>
 
@@ -385,21 +385,189 @@ new class extends Component {
                     @endforeach
                 </select>
 
-                <select wire:model.live="accountFilter"
-                    class="bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:ring-4 focus:ring-indigo-50 transition-all outline-none">
-                    <option value="">All Accounts</option>
-                    @foreach($accounts as $account)
-                        <option value="{{ $account->id }}">{{ $account->name }}</option>
-                    @endforeach
-                </select>
+                @php
+                    $accountOptions = $accounts->map(fn ($a) => [
+                        'id' => (string) $a->id,
+                        'name' => (string) $a->name,
+                        'bank' => (string) ($a->bank_name ?? ''),
+                        'type' => (string) ($a->account_type ?? 'general'),
+                    ])->values();
 
-                <select wire:model.live="tagFilter"
-                    class="bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:ring-4 focus:ring-indigo-50 transition-all outline-none">
-                    <option value="">All Tags</option>
-                    @foreach($tags as $tag)
-                        <option value="{{ $tag->name }}">{{ $tag->name }}</option>
-                    @endforeach
-                </select>
+                    $categoryOptions = $tags->map(fn ($t) => [
+                        'name' => (string) $t->name,
+                        'color' => (string) ($t->color ?? '#6366f1'),
+                    ])->values();
+
+                    $selectedAccountObj = $accountFilter ? $accounts->firstWhere('id', $accountFilter) : null;
+                    $selectedCategoryObj = $tagFilter ? $tags->firstWhere('name', $tagFilter) : null;
+                @endphp
+
+                <!-- Searchable All Accounts Dropdown -->
+                <div class="relative"
+                    x-data="{
+                        open: false,
+                        query: '',
+                        items: {{ \Illuminate\Support\Js::from($accountOptions) }},
+                        get filtered() {
+                            const q = this.query.trim().toLowerCase();
+                            if (!q) return this.items;
+                            return this.items.filter(i =>
+                                i.name.toLowerCase().includes(q) ||
+                                i.bank.toLowerCase().includes(q) ||
+                                i.type.toLowerCase().includes(q)
+                            );
+                        },
+                        select(val) {
+                            this.open = false;
+                            this.query = '';
+                            $wire.set('accountFilter', val);
+                        }
+                    }"
+                    @click.away="open = false"
+                    @keydown.escape.window="open = false">
+                    <button type="button"
+                        @click="open = !open; if (open) $nextTick(() => $refs.accSearch.focus())"
+                        class="bg-white border {{ $accountFilter ? 'border-indigo-300 ring-2 ring-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-800' }} rounded-2xl px-4 py-3 text-sm font-bold hover:border-slate-300 transition-all outline-none flex items-center justify-between gap-2.5 min-w-[175px]">
+                        <span class="truncate max-w-[150px]">
+                            {{ $selectedAccountObj ? $selectedAccountObj->name : 'All Accounts' }}
+                        </span>
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 shrink-0 transition-transform" :class="{ 'rotate-180': open }" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                        </svg>
+                    </button>
+
+                    <div x-show="open"
+                        x-transition:enter="transition ease-out duration-100"
+                        x-transition:enter-start="opacity-0 scale-95"
+                        x-transition:enter-end="opacity-100 scale-100"
+                        x-transition:leave="transition ease-in duration-75"
+                        x-transition:leave-start="opacity-100 scale-100"
+                        x-transition:leave-end="opacity-0 scale-95"
+                        style="display: none;"
+                        class="absolute left-0 sm:right-0 sm:left-auto mt-2 w-64 bg-white rounded-2xl shadow-xl border border-slate-200 z-50 overflow-hidden">
+                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/60">
+                            <div class="relative">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                                </svg>
+                                <input x-ref="accSearch" type="text" x-model="query"
+                                    @keydown.enter.prevent="if (filtered.length > 0) select(filtered[0].id)"
+                                    placeholder="Search accounts..."
+                                    class="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 outline-none">
+                            </div>
+                        </div>
+                        <div class="max-h-60 overflow-y-auto py-1.5">
+                            <button type="button" @click="select('')"
+                                class="w-full px-3.5 py-2 text-left text-xs font-bold flex items-center justify-between transition-colors {{ !$accountFilter ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-50' }}">
+                                <span>All Accounts</span>
+                                @if(!$accountFilter)
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-indigo-600" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
+                                    </svg>
+                                @endif
+                            </button>
+                            <template x-for="acc in filtered" :key="acc.id">
+                                <button type="button" @click="select(acc.id)"
+                                    class="w-full px-3.5 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors hover:bg-slate-50"
+                                    :class="acc.id === String($wire.accountFilter || '') ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700 font-semibold'">
+                                    <div class="min-w-0">
+                                        <div class="truncate" x-text="acc.name"></div>
+                                        <div class="text-[10px] text-slate-400 uppercase tracking-wider truncate" x-text="acc.bank ? acc.bank + ' · ' + acc.type : acc.type"></div>
+                                    </div>
+                                    <svg x-show="acc.id === String($wire.accountFilter || '')" xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-indigo-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
+                                    </svg>
+                                </button>
+                            </template>
+                            <div x-show="filtered.length === 0" class="px-3.5 py-4 text-center text-xs text-slate-400 font-medium">
+                                No matching accounts
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Searchable All Category Dropdown -->
+                <div class="relative"
+                    x-data="{
+                        open: false,
+                        query: '',
+                        items: {{ \Illuminate\Support\Js::from($categoryOptions) }},
+                        get filtered() {
+                            const q = this.query.trim().toLowerCase();
+                            if (!q) return this.items;
+                            return this.items.filter(i => i.name.toLowerCase().includes(q));
+                        },
+                        select(val) {
+                            this.open = false;
+                            this.query = '';
+                            $wire.set('tagFilter', val);
+                        }
+                    }"
+                    @click.away="open = false"
+                    @keydown.escape.window="open = false">
+                    <button type="button"
+                        @click="open = !open; if (open) $nextTick(() => $refs.catSearch.focus())"
+                        class="bg-white border {{ $tagFilter ? 'border-indigo-300 ring-2 ring-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-800' }} rounded-2xl px-4 py-3 text-sm font-bold hover:border-slate-300 transition-all outline-none flex items-center justify-between gap-2.5 min-w-[175px]">
+                        <span class="flex items-center gap-2 truncate max-w-[150px]">
+                            @if($selectedCategoryObj)
+                                <span class="h-2.5 w-2.5 rounded-full shrink-0" style="background-color: {{ $selectedCategoryObj->color ?? '#6366f1' }}"></span>
+                            @endif
+                            <span class="truncate">{{ $tagFilter ?: 'All Category' }}</span>
+                        </span>
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 shrink-0 transition-transform" :class="{ 'rotate-180': open }" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                        </svg>
+                    </button>
+
+                    <div x-show="open"
+                        x-transition:enter="transition ease-out duration-100"
+                        x-transition:enter-start="opacity-0 scale-95"
+                        x-transition:enter-end="opacity-100 scale-100"
+                        x-transition:leave="transition ease-in duration-75"
+                        x-transition:leave-start="opacity-100 scale-100"
+                        x-transition:leave-end="opacity-0 scale-95"
+                        style="display: none;"
+                        class="absolute left-0 sm:right-0 sm:left-auto mt-2 w-64 bg-white rounded-2xl shadow-xl border border-slate-200 z-50 overflow-hidden">
+                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/60">
+                            <div class="relative">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                                </svg>
+                                <input x-ref="catSearch" type="text" x-model="query"
+                                    @keydown.enter.prevent="if (filtered.length > 0) select(filtered[0].name)"
+                                    placeholder="Search category..."
+                                    class="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 outline-none">
+                            </div>
+                        </div>
+                        <div class="max-h-60 overflow-y-auto py-1.5">
+                            <button type="button" @click="select('')"
+                                class="w-full px-3.5 py-2 text-left text-xs font-bold flex items-center justify-between transition-colors {{ !$tagFilter ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-50' }}">
+                                <span>All Category</span>
+                                @if(!$tagFilter)
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-indigo-600" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
+                                    </svg>
+                                @endif
+                            </button>
+                            <template x-for="cat in filtered" :key="cat.name">
+                                <button type="button" @click="select(cat.name)"
+                                    class="w-full px-3.5 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors hover:bg-slate-50"
+                                    :class="cat.name === String($wire.tagFilter || '') ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700 font-semibold'">
+                                    <span class="flex items-center gap-2 min-w-0">
+                                        <span class="h-2.5 w-2.5 rounded-full shrink-0" :style="'background-color: ' + cat.color"></span>
+                                        <span class="truncate" x-text="cat.name"></span>
+                                    </span>
+                                    <svg x-show="cat.name === String($wire.tagFilter || '')" xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-indigo-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
+                                    </svg>
+                                </button>
+                            </template>
+                            <div x-show="filtered.length === 0" class="px-3.5 py-4 text-center text-xs text-slate-400 font-medium">
+                                No matching categories
+                            </div>
+                        </div>
+                    </div>
+                </div>
 
                 @if($fromDate || $toDate || $typeFilter || $userFilter || $accountFilter || $search || $tagFilter)
                     <button wire:click="resetFilters"
@@ -607,7 +775,7 @@ new class extends Component {
             </table>
         </div>
 
-        <div class="p-6 border-t border-slate-50 bg-slate-50/30">
+        <div class="p-6 border-t border-slate-50 bg-slate-50/30 rounded-b-3xl">
             {{ $transactions->links() }}
         </div>
     </div>
