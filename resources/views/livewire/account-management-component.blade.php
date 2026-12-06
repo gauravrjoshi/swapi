@@ -194,14 +194,27 @@ new class extends Component
         $allAccounts = $accountService->getAccounts(Auth::id());
         $accountIds = $allAccounts->pluck('id')->all();
 
-        $txCounts = !empty($accountIds)
-            ? Transaction::query()
-                ->select('account_id', DB::raw('COUNT(*) as total'))
-                ->whereIn('account_id', $accountIds)
-                ->groupBy('account_id')
-                ->pluck('total', 'account_id')
-                ->all()
-            : [];
+        $txCounts = [];
+        if (!empty($accountIds)) {
+            $txRows = Transaction::query()
+                ->where(function ($q) use ($accountIds) {
+                    $q->whereIn('account_id', $accountIds)
+                        ->orWhereIn('from_account_id', $accountIds)
+                        ->orWhereIn('to_account_id', $accountIds);
+                })
+                ->get(['account_id', 'from_account_id', 'to_account_id']);
+
+            foreach ($txRows as $tx) {
+                $involved = array_unique(array_filter([
+                    $tx->account_id,
+                    $tx->from_account_id,
+                    $tx->to_account_id,
+                ]));
+                foreach ($involved as $accId) {
+                    $txCounts[$accId] = ($txCounts[$accId] ?? 0) + 1;
+                }
+            }
+        }
 
         $typeTotals = [
             'salary' => 0.0,
