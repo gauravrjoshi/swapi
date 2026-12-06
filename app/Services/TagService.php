@@ -2,8 +2,12 @@
 
 namespace App\Services;
 
+use App\Models\Budget;
 use App\Models\Tag;
+use App\Models\Transaction;
+use App\Models\User;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Validation\Rule;
 
@@ -92,6 +96,19 @@ class TagService
                 return $defaultTag;
             }
         }
+
+        $user = Auth::id() === $userId
+            ? Auth::user()
+            : \App\Models\User::withoutGlobalScopes()->find($userId);
+
+        if ($user && $user->unid !== null) {
+            return Tag::whereIn('user_id', function ($query) use ($user) {
+                $query->select('id')
+                    ->from('users')
+                    ->where('unid', $user->unid);
+            })->findOrFail($id);
+        }
+
         return Tag::where('user_id', $userId)->findOrFail($id);
     }
 
@@ -108,7 +125,56 @@ class TagService
     }
 
     /**
-     * Update an existing tag.
+     * Get all user IDs belonging to the same workspace (unid) as the given user.
+     */
+    protected function getWorkspaceUserIds(int $userId): array
+    {
+        $user = Auth::id() === $userId
+            ? Auth::user()
+            : User::withoutGlobalScopes()->find($userId);
+
+        if ($user && $user->unid !== null) {
+            return User::withoutGlobalScopes()
+                ->where('unid', $user->unid)
+                ->pluck('id')
+                ->all();
+        }
+
+        return [$userId];
+    }
+
+    /**
+     * Count how many workspace transactions and budgets currently use this tag.
+     */
+    public function getTagUsage(int $id, int $userId): array
+    {
+        $tag = $this->getTagById($id, $userId);
+        $workspaceUserIds = $this->getWorkspaceUserIds($userId);
+
+        $txCount = Transaction::withoutGlobalScopes()
+            ->whereIn('user_id', $workspaceUserIds)
+            ->where(function ($q) use ($tag) {
+                $q->where('tag_id', $tag->id)
+                    ->orWhere('tag', $tag->name);
+            })
+            ->count();
+
+        $budgetCount = Budget::withoutGlobalScopes()
+            ->whereIn('user_id', $workspaceUserIds)
+            ->where(function ($q) use ($tag) {
+                $q->where('tag_id', $tag->id)
+                    ->orWhere('tag', $tag->name);
+            })
+            ->count();
+
+        return [
+            'transactions' => $txCount,
+            'budgets' => $budgetCount,
+        ];
+    }
+
+    /**
+     * Update an existing tag and sync its name across workspace transactions & budgets.
      *
      * @param int $id
      * @param int $userId
@@ -120,25 +186,114 @@ class TagService
         if ($id < 0) {
             abort(422, 'System tags cannot be modified.');
         }
-        $tag = $this->getTagById($id, $userId);
-        $tag->update($data);
-        return $tag;
+
+        return DB::transaction(function () use ($id, $userId, $data) {
+            $tag = $this->getTagById($id, $userId);
+            $oldName = $tag->name;
+            $tag->update($data);
+
+            if (isset($data['name']) && $data['name'] !== $oldName) {
+                $workspaceUserIds = $this->getWorkspaceUserIds($userId);
+
+                Transaction::withoutGlobalScopes()
+                    ->whereIn('user_id', $workspaceUserIds)
+                    ->where(function ($q) use ($tag, $oldName) {
+                        $q->where('tag_id', $tag->id)
+                            ->orWhere('tag', $oldName);
+                    })
+                    ->update([
+                        'tag' => $tag->name,
+                        'tag_id' => $tag->id,
+                    ]);
+
+                Budget::withoutGlobalScopes()
+                    ->whereIn('user_id', $workspaceUserIds)
+                    ->where(function ($q) use ($tag, $oldName) {
+                        $q->where('tag_id', $tag->id)
+                            ->orWhere('tag', $oldName);
+                    })
+                    ->update([
+                        'tag' => $tag->name,
+                        'tag_id' => $tag->id,
+                    ]);
+            }
+
+            return $tag;
+        });
     }
 
     /**
-     * Delete a tag.
+     * Delete a tag, optionally reassigning linked transactions & budgets to another category.
      *
      * @param int $id
      * @param int $userId
+     * @param string|null $reassignToTagName
      * @return bool|null
      */
-    public function deleteTag(int $id, int $userId): ?bool
+    public function deleteTag(int $id, int $userId, ?string $reassignToTagName = null): ?bool
     {
         if ($id < 0) {
             abort(422, 'System tags cannot be deleted.');
         }
-        $tag = $this->getTagById($id, $userId);
-        return $tag->delete();
+
+        return DB::transaction(function () use ($id, $userId, $reassignToTagName) {
+            $tag = $this->getTagById($id, $userId);
+            $workspaceUserIds = $this->getWorkspaceUserIds($userId);
+
+            if ($reassignToTagName !== null && trim($reassignToTagName) !== '') {
+                $target = $this->resolveTag($userId, null, $reassignToTagName);
+
+                if ($target && (int) $target->id !== (int) $tag->id) {
+                    Transaction::withoutGlobalScopes()
+                        ->whereIn('user_id', $workspaceUserIds)
+                        ->where(function ($q) use ($tag) {
+                            $q->where('tag_id', $tag->id)
+                                ->orWhere('tag', $tag->name);
+                        })
+                        ->update([
+                            'tag' => $target->name,
+                            'tag_id' => $target->id,
+                        ]);
+
+                    $targetBudgetExists = Budget::withoutGlobalScopes()
+                        ->whereIn('user_id', $workspaceUserIds)
+                        ->where(function ($q) use ($target) {
+                            $q->where('tag_id', $target->id)
+                                ->orWhere('tag', $target->name);
+                        })
+                        ->exists();
+
+                    $oldBudgetsQuery = Budget::withoutGlobalScopes()
+                        ->whereIn('user_id', $workspaceUserIds)
+                        ->where(function ($q) use ($tag) {
+                            $q->where('tag_id', $tag->id)
+                                ->orWhere('tag', $tag->name);
+                        });
+
+                    if ($targetBudgetExists) {
+                        $oldBudgetsQuery->delete();
+                    } else {
+                        $oldBudgetsQuery->update([
+                            'tag' => $target->name,
+                            'tag_id' => $target->id,
+                        ]);
+                    }
+                }
+            } else {
+                // Keep historical text label, clear stale tag_id reference
+                Transaction::withoutGlobalScopes()
+                    ->whereIn('user_id', $workspaceUserIds)
+                    ->where('tag_id', $tag->id)
+                    ->update(['tag_id' => null]);
+
+                Budget::withoutGlobalScopes()
+                    ->whereIn('user_id', $workspaceUserIds)
+                    ->where('tag_id', $tag->id)
+                    ->update(['tag_id' => null]);
+            }
+
+            return $tag->delete();
+        });
     }
 
     /**

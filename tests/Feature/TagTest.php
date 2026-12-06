@@ -2,9 +2,13 @@
 
 namespace Tests\Feature;
 
+use App\Models\Account;
+use App\Models\Budget;
 use App\Models\Tag;
+use App\Models\Transaction;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Livewire\Volt\Volt;
 use Tests\TestCase;
 use Laravel\Sanctum\Sanctum;
 
@@ -259,5 +263,109 @@ class TagTest extends TestCase
         $response = $this->deleteJson('/api/v1/tags/-1');
 
         $response->assertStatus(422);
+    }
+
+    public function test_can_edit_and_delete_shared_workspace_tag_within_same_unid_but_not_other_unid()
+    {
+        $userA = User::factory()->create(['unid' => 2510]);
+        $userB = User::factory()->create(['unid' => 2510]);
+        $userC = User::factory()->create(['unid' => 2511]);
+
+        $sharedTag = Tag::create(['name' => 'Ac', 'color' => '#6366f1', 'user_id' => $userB->id]);
+        $otherTag = Tag::create(['name' => 'Private', 'color' => '#10b981', 'user_id' => $userC->id]);
+
+        // User A (same unid) can edit & update User B's tag via Livewire Volt on /tags
+        $this->actingAs($userA);
+
+        Volt::test('tag-management-component')
+            ->call('editTag', $sharedTag->id)
+            ->assertSet('editingTagId', $sharedTag->id)
+            ->assertSet('editName', 'Ac')
+            ->set('editName', 'AC & Cooling')
+            ->set('editColor', '#0ea5e9')
+            ->call('updateTag')
+            ->assertSet('editingTagId', null);
+
+        $this->assertDatabaseHas('tags', [
+            'id' => $sharedTag->id,
+            'name' => 'AC & Cooling',
+            'color' => '#0ea5e9',
+        ]);
+
+        // User C (different unid) still gets 404 trying to update User B's tag
+        Sanctum::actingAs($userC, ['*']);
+        $this->putJson("/api/v1/tags/{$sharedTag->id}", [
+            'name' => 'Hacked',
+            'color' => '#000000',
+        ])->assertStatus(404);
+
+        // User A (same unid) can delete shared tag cleanly
+        $this->actingAs($userA);
+        Volt::test('tag-management-component')
+            ->call('deleteTag', $sharedTag->id);
+
+        $this->assertDatabaseMissing('tags', ['id' => $sharedTag->id]);
+        $this->assertDatabaseHas('tags', ['id' => $otherTag->id]);
+    }
+
+    public function test_renaming_tag_syncs_transactions_and_budgets_and_delete_modal_supports_reassignment()
+    {
+        $user = User::factory()->create(['unid' => 2510]);
+        $account = Account::create([
+            'name' => 'HDFC',
+            'balance' => 10000,
+            'user_id' => $user->id,
+            'account_type' => 'general',
+        ]);
+
+        $tag = Tag::create(['name' => 'Ac', 'color' => '#6366f1', 'user_id' => $user->id]);
+
+        $tx = Transaction::create([
+            'date' => now()->toDateString(),
+            'time' => '12:00:00',
+            'description' => 'AC Service',
+            'transaction_details' => 'AC Service',
+            'account' => 'HDFC',
+            'account_id' => $account->id,
+            'amount' => 1500,
+            'type' => 'debit',
+            'tag' => 'Ac',
+            'tag_id' => $tag->id,
+            'user_id' => $user->id,
+        ]);
+
+        $budget = Budget::create([
+            'user_id' => $user->id,
+            'tag' => 'Ac',
+            'tag_id' => $tag->id,
+            'amount' => 5000,
+        ]);
+
+        $this->actingAs($user);
+
+        // 1. Rename "Ac" -> "AC Maintenance" and verify transaction & budget both sync
+        Volt::test('tag-management-component')
+            ->call('editTag', $tag->id)
+            ->set('editName', 'AC Maintenance')
+            ->call('updateTag');
+
+        $this->assertEquals('AC Maintenance', $tx->fresh()->tag);
+        $this->assertEquals('AC Maintenance', $budget->fresh()->tag);
+
+        // 2. Open delete modal -> reports 1 transaction & 1 budget, then reassign to "Food & Drinks" (system tag -1)
+        Volt::test('tag-management-component')
+            ->call('confirmDeleteTag', $tag->id)
+            ->assertSet('deletingTagId', $tag->id)
+            ->assertSet('deletingTxCount', 1)
+            ->assertSet('deletingBudgetCount', 1)
+            ->set('reassignToTag', 'Food & Drinks')
+            ->call('deleteTag')
+            ->assertSet('deletingTagId', null);
+
+        $this->assertDatabaseMissing('tags', ['id' => $tag->id]);
+        $this->assertEquals('Food & Drinks', $tx->fresh()->tag);
+        $this->assertEquals(-1, $tx->fresh()->tag_id);
+        $this->assertEquals('Food & Drinks', $budget->fresh()->tag);
+        $this->assertEquals(-1, $budget->fresh()->tag_id);
     }
 }
