@@ -34,6 +34,7 @@ new class extends Component
     public $account_number;
     public $ifsc_code;
     public $branch_address;
+    public $remarks;
 
     // Other modals
     public $sharingAccountId = null;
@@ -42,7 +43,7 @@ new class extends Component
     public function openCreate($defaultType = null)
     {
         $this->resetValidation();
-        $this->reset(['formAccountId', 'name', 'initial_balance', 'balance', 'account_type', 'bank_name', 'account_holder_name', 'account_number', 'ifsc_code', 'branch_address']);
+        $this->reset(['formAccountId', 'name', 'initial_balance', 'balance', 'account_type', 'bank_name', 'account_holder_name', 'account_number', 'ifsc_code', 'branch_address', 'remarks']);
         $this->account_type = in_array($defaultType, Account::TYPES, true)
             ? $defaultType
             : (in_array($this->typeFilter, Account::TYPES, true) ? $this->typeFilter : 'general');
@@ -68,6 +69,7 @@ new class extends Component
         $this->account_number = $account->account_number;
         $this->ifsc_code = $account->ifsc_code;
         $this->branch_address = $account->branch_address;
+        $this->remarks = $account->remarks;
         $this->isEdit = true;
         $this->showModal = true;
     }
@@ -84,6 +86,7 @@ new class extends Component
                 'account_number' => 'nullable|string|max:255',
                 'ifsc_code' => 'nullable|string|max:255',
                 'branch_address' => 'nullable|string|max:500',
+                'remarks' => 'nullable|string|max:1000',
             ]);
             $account = Account::findOrFail($this->formAccountId);
             $accountService->updateAccount($account, [
@@ -95,6 +98,7 @@ new class extends Component
                 'account_number' => $this->account_number,
                 'ifsc_code' => $this->ifsc_code,
                 'branch_address' => $this->branch_address,
+                'remarks' => $this->remarks,
             ]);
             session()->flash('account-message', 'Account updated successfully.');
         } else {
@@ -107,6 +111,7 @@ new class extends Component
                 'account_number' => 'nullable|string|max:255',
                 'ifsc_code' => 'nullable|string|max:255',
                 'branch_address' => 'nullable|string|max:500',
+                'remarks' => 'nullable|string|max:1000',
             ]);
             $accountService->createAccount([
                 'name' => $this->name,
@@ -117,6 +122,7 @@ new class extends Component
                 'account_number' => $this->account_number,
                 'ifsc_code' => $this->ifsc_code,
                 'branch_address' => $this->branch_address,
+                'remarks' => $this->remarks,
                 'user_id' => Auth::id(),
             ]);
             session()->flash('account-message', 'Account created successfully.');
@@ -242,6 +248,7 @@ new class extends Component
                     $acc->account_holder_name,
                     $acc->account_number,
                     $acc->ifsc_code,
+                    $acc->remarks,
                     $acc->user?->name,
                 ])));
                 if (!str_contains($haystack, $searchTerm)) {
@@ -577,6 +584,11 @@ new class extends Component
                                                                 {{ $account->tx_count }} {{ Str::plural('txn', $account->tx_count) }}
                                                             </a>
                                                         </div>
+                                                        @if($account->remarks)
+                                                            <p class="text-xs text-slate-500 italic truncate max-w-md mt-1" title="{{ $account->remarks }}">
+                                                                {{ $account->remarks }}
+                                                            </p>
+                                                        @endif
                                                     </div>
                                                 </div>
                                             </td>
@@ -670,6 +682,11 @@ new class extends Component
                                                         {{ $account->tx_count }} {{ Str::plural('txn', $account->tx_count) }}
                                                     </a>
                                                 </div>
+                                                @if($account->remarks)
+                                                    <p class="text-xs text-slate-500 italic truncate max-w-md mt-1" title="{{ $account->remarks }}">
+                                                        {{ $account->remarks }}
+                                                    </p>
+                                                @endif
                                             </div>
                                         </div>
                                     </td>
@@ -855,6 +872,12 @@ new class extends Component
                                 <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Branch Address</label>
                                 <textarea wire:model="branch_address" rows="2" placeholder="Branch address..."
                                     class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm resize-none"></textarea>
+                            </div>
+                            <div class="space-y-1.5 md:col-span-2">
+                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Remarks</label>
+                                <textarea wire:model="remarks" rows="2" placeholder="Optional notes (e.g. Nominee, auto-debit info, lock-in period, billing date)..."
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm resize-none"></textarea>
+                                @error('remarks') <span class="text-xs text-rose-500 font-semibold ml-1 block">{{ $message }}</span> @enderror
                             </div>
                         </div>
                     </div>

@@ -154,22 +154,28 @@ class AccountTest extends TestCase
             ->assertSet('account_type', 'liability')
             ->set('name', 'Car Loan')
             ->set('initial_balance', 200000)
+            ->set('remarks', 'EMI auto-debit on 5th of every month')
             ->call('save')
             ->assertSet('showModal', false)
-            ->assertSee('Car Loan');
+            ->assertSee('Car Loan')
+            ->assertSee('EMI auto-debit on 5th of every month');
 
         $carLoan = Account::where('name', 'Car Loan')->firstOrFail();
         $this->assertEquals('liability', $carLoan->account_type);
         $this->assertEquals(200000.00, (float) $carLoan->balance);
+        $this->assertEquals('EMI auto-debit on 5th of every month', $carLoan->remarks);
 
         Volt::test('account-management-component')
             ->call('openEdit', $carLoan->id)
             ->assertSet('showModal', true)
+            ->assertSet('remarks', 'EMI auto-debit on 5th of every month')
             ->set('balance', 180000)
+            ->set('remarks', 'Updated EMI note')
             ->call('save')
             ->assertSet('showModal', false);
 
         $this->assertEquals(180000.00, (float) $carLoan->fresh()->balance);
+        $this->assertEquals('Updated EMI note', $carLoan->fresh()->remarks);
 
         Volt::test('account-management-component')
             ->call('confirmDelete', $carLoan->id)

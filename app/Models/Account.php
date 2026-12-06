@@ -34,6 +34,7 @@ class Account extends Model
         'account_number',
         'ifsc_code',
         'branch_address',
+        'remarks',
         'account_type',
     ];
 

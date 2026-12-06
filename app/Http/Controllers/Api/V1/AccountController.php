@@ -51,6 +51,7 @@ class AccountController extends Controller
             'account_number' => 'nullable|string|max:255',
             'ifsc_code' => 'nullable|string|max:255',
             'branch_address' => 'nullable|string|max:1000',
+            'remarks' => 'nullable|string|max:1000',
             'account_type' => 'nullable|string|in:salary,general,savings,cash,investment,liability',
         ]);
 
@@ -92,6 +93,7 @@ class AccountController extends Controller
             'account_number' => 'nullable|string|max:255',
             'ifsc_code' => 'nullable|string|max:255',
             'branch_address' => 'nullable|string|max:1000',
+            'remarks' => 'nullable|string|max:1000',
             'account_type' => 'nullable|string|in:salary,general,savings,cash,investment,liability',
         ]);
 

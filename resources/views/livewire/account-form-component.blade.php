@@ -17,6 +17,7 @@ new class extends Component
     public $account_number;
     public $ifsc_code;
     public $branch_address;
+    public $remarks;
     public $balance;
 
     public bool $isEdit = false;
@@ -39,6 +40,7 @@ new class extends Component
             $this->account_number = $account->account_number;
             $this->ifsc_code = $account->ifsc_code;
             $this->branch_address = $account->branch_address;
+            $this->remarks = $account->remarks;
         }
     }
 
@@ -65,6 +67,7 @@ new class extends Component
                 'account_number'      => 'nullable|string|max:255',
                 'ifsc_code'           => 'nullable|string|max:255',
                 'branch_address'      => 'nullable|string|max:500',
+                'remarks'             => 'nullable|string|max:1000',
             ]);
 
             $account = Account::findOrFail($this->accountId);
@@ -77,6 +80,7 @@ new class extends Component
                 'account_number'      => $this->account_number,
                 'ifsc_code'           => $this->ifsc_code,
                 'branch_address'      => $this->branch_address,
+                'remarks'             => $this->remarks,
             ]);
 
             session()->flash('account-message', 'Account updated successfully.');
@@ -98,6 +102,7 @@ new class extends Component
                 'account_number'      => 'nullable|string|max:255',
                 'ifsc_code'           => 'nullable|string|max:255',
                 'branch_address'      => 'nullable|string|max:500',
+                'remarks'             => 'nullable|string|max:1000',
             ]);
 
             $accountService->createAccount([
@@ -110,6 +115,7 @@ new class extends Component
                 'account_number'      => $this->account_number,
                 'ifsc_code'           => $this->ifsc_code,
                 'branch_address'      => $this->branch_address,
+                'remarks'             => $this->remarks,
                 'user_id'       => $user->id,
             ]);
 
@@ -221,6 +227,12 @@ new class extends Component
                         <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Branch Address</label>
                         <textarea wire:model="branch_address" rows="2" placeholder="Branch address..."
                             class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-all text-sm resize-none"></textarea>
+                    </div>
+                    <div class="space-y-1.5">
+                        <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Remarks</label>
+                        <textarea wire:model="remarks" rows="2" placeholder="Optional notes (e.g. Nominee, auto-debit info, billing date)..."
+                            class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-all text-sm resize-none"></textarea>
+                        @error('remarks') <span class="text-[10px] text-rose-500 font-bold ml-1">{{ $message }}</span> @enderror
                     </div>
                 </div>
             </div>
