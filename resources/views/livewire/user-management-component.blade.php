@@ -31,7 +31,8 @@ new class extends Component
 
         $validated['password'] = Hash::make($validated['password']);
         
-        User::create($validated);
+        $user = User::create($validated);
+        app(\App\Services\RolePermissionService::class)->assignRoleToUser($user, \App\Enums\RoleEnums::MEMBER->value);
 
         $this->reset(['name', 'email', 'password']);
         session()->flash('user-message', 'User added successfully.');
@@ -76,6 +77,10 @@ new class extends Component
         }
 
         $user->update($data);
+        app(\App\Services\RolePermissionService::class)->assignRoleToUser(
+            $user,
+            $this->editIsAdmin ? \App\Enums\RoleEnums::ADMIN->value : \App\Enums\RoleEnums::MEMBER->value
+        );
 
         $this->cancelEdit();
         session()->flash('user-message', 'User updated successfully.');

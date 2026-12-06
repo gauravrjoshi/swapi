@@ -425,12 +425,13 @@ class TransactionService
                     ->orWhere('tag', 'like', '%' . $search . '%');
             });
         }
-        // if auth user is admin then he can see all transactions
-        if (!auth()->user()->isAdmin()) {
-            $query->where('user_id', auth()->id());
-        }
+        // Admins or roles granted 'view_all_transactions' can view all workspace (unid-scoped) transactions
+        $authUser = auth()->user();
+        $canViewAllTransactions = $authUser ? $authUser->canViewAllTransactions() : false;
 
-        if (!empty($filters['user_id'])) {
+        if (!$canViewAllTransactions) {
+            $query->where('user_id', $authUser ? $authUser->id : $userId);
+        } elseif (!empty($filters['user_id'])) {
             $query->where('user_id', $filters['user_id']);
         }
 

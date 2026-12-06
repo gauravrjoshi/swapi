@@ -214,7 +214,7 @@ new class extends Component {
     public function openMakeRecurringModal($id)
     {
         $tx = Transaction::findOrFail($id);
-        if ($tx->type === 'transfer') {
+        if ($tx->type === 'transfer' || !$tx->canBeManagedBy(auth()->id())) {
             return;
         }
 
@@ -290,17 +290,20 @@ new class extends Component {
             ->flip()
             ->all();
 
+        $canViewAllTransactions = auth()->user()->canViewAllTransactions();
+
         return [
             'transactions' => $service->getTransactions(auth()->id(), [
                 'search' => $this->search,
                 'type' => $this->typeFilter,
-                'user_id' => $this->userFilter,
+                'user_id' => $canViewAllTransactions ? $this->userFilter : '',
                 'account_id' => $this->accountFilter,
                 'from_date' => $this->fromDate,
                 'to_date' => $this->toDate,
                 'tag_id' => $this->tagFilter,
             ], 20),
-            'users' => \App\Models\User::all(),
+            'canViewAllTransactions' => $canViewAllTransactions,
+            'users' => $canViewAllTransactions ? \App\Models\User::orderBy('name')->get() : collect(),
             'accounts' => \App\Models\Account::orderBy('name')->get(),
             'tags' => app(App\Services\TagService::class)->getTags(auth()->id()),
             'recurringNames' => $recurringNames,
@@ -317,7 +320,7 @@ new class extends Component {
             <p class="text-slate-500 mt-1">View and manage every financial record in the system</p>
         </div>
         <div class="flex gap-4">
-            <a href="{{ route('transactions.download', ['search' => $search, 'type' => $typeFilter, 'user' => $userFilter, 'account' => $accountFilter, 'from' => $fromDate, 'to' => $toDate]) }}"
+            <a href="{{ route('transactions.download', ['search' => $search, 'type' => $typeFilter, 'user' => $canViewAllTransactions ? $userFilter : null, 'account' => $accountFilter, 'from' => $fromDate, 'to' => $toDate]) }}"
                 class="bg-white border border-slate-200 text-slate-600 px-6 py-3 rounded-2xl font-bold hover:bg-slate-50 transition-all flex items-center gap-2 shadow-sm">
                 <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24"
                     stroke="currentColor">
@@ -377,13 +380,15 @@ new class extends Component {
                     <option value="transfer">Transfer</option>
                 </select>
 
-                <select wire:model.live="userFilter"
-                    class="bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:ring-4 focus:ring-indigo-50 transition-all outline-none">
-                    <option value="">All Users</option>
-                    @foreach($users as $user)
-                        <option value="{{ $user->id }}">{{ $user->name }}</option>
-                    @endforeach
-                </select>
+                @if($canViewAllTransactions)
+                    <select wire:model.live="userFilter"
+                        class="bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:ring-4 focus:ring-indigo-50 transition-all outline-none">
+                        <option value="">All Users</option>
+                        @foreach($users as $user)
+                            <option value="{{ $user->id }}">{{ $user->name }}</option>
+                        @endforeach
+                    </select>
+                @endif
 
                 @php
                     $accountOptions = $accounts->map(fn ($a) => [
@@ -711,18 +716,18 @@ new class extends Component {
                             <td class="px-6 py-5 text-right whitespace-nowrap">
                                 <div
                                     class="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-all">
-                                    @if($tx->type !== 'transfer')
-                                        <button type="button" wire:click="openMakeRecurringModal({{ $tx->id }})"
-                                            class="p-2 text-slate-400 hover:text-purple-600 hover:bg-white rounded-xl transition-all shadow-sm"
-                                            title="Make Recurring">
-                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none"
-                                                viewBox="0 0 24 24" stroke="currentColor">
-                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                                    d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                                            </svg>
-                                        </button>
-                                    @endif
                                     @if($tx->canBeManagedBy(auth()->id()))
+                                        @if($tx->type !== 'transfer')
+                                            <button type="button" wire:click="openMakeRecurringModal({{ $tx->id }})"
+                                                class="p-2 text-slate-400 hover:text-purple-600 hover:bg-white rounded-xl transition-all shadow-sm"
+                                                title="Make Recurring">
+                                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none"
+                                                    viewBox="0 0 24 24" stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                        d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                                                </svg>
+                                            </button>
+                                        @endif
                                         <button
                                             @click="showNewEntryModal = true; $dispatch('edit-transaction', { id: {{ $tx->id }} })"
                                             class="p-2 text-slate-400 hover:text-indigo-600 hover:bg-white rounded-xl transition-all shadow-sm"

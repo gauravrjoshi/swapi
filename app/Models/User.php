@@ -49,6 +49,33 @@ class User extends Authenticatable
         return (bool) $this->is_admin;
     }
 
+    public function canViewAllTransactions(): bool
+    {
+        if ($this->isAdmin() || $this->hasRole(\App\Enums\RoleEnums::ADMIN->value, 'web')) {
+            return true;
+        }
+
+        try {
+            if ($this->hasPermissionTo(\App\Enums\PermissionEmnum::VIEW_ALL_TRANSACTIONS->value, 'web')) {
+                return true;
+            }
+
+            if ($this->roles()->doesntExist()) {
+                $memberRole = \Spatie\Permission\Models\Role::where('name', \App\Enums\RoleEnums::MEMBER->value)
+                    ->where('guard_name', 'web')
+                    ->first();
+
+                return $memberRole
+                    ? $memberRole->hasPermissionTo(\App\Enums\PermissionEmnum::VIEW_ALL_TRANSACTIONS->value, 'web')
+                    : false;
+            }
+        } catch (\Spatie\Permission\Exceptions\PermissionDoesNotExist $e) {
+            return false;
+        }
+
+        return false;
+    }
+
     public function accounts()
     {
         return $this->hasMany(Account::class);

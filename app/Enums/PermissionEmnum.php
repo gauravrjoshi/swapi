@@ -10,4 +10,5 @@ enum PermissionEmnum: string
     case MANAGE_TAGS = 'manage_tags';
     case MANAGE_MEMBERS = 'manage_members';
     case VIEW_ALL_DASHBOARDS = 'view_all_dashboards';
+    case VIEW_ALL_TRANSACTIONS = 'view_all_transactions';
 }

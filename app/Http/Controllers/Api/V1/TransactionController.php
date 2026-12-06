@@ -130,20 +130,20 @@ class TransactionController extends Controller
      */
     public function show(Request $request, Transaction $transaction)
     {
-        if ((int) $transaction->user_id !== (int) $request->user()->id) {
+        if ((int) $transaction->user_id !== (int) $request->user()->id && !$request->user()->canViewAllTransactions()) {
             abort(403);
         }
         return response()->json($transaction);
     }
 
     /**
-     * Stream the receipt attachment — only accessible by the transaction owner.
+     * Stream the receipt attachment — accessible by the owner or users permitted to view all workspace transactions.
      */
     public function receipt(Request $request, $id)
     {
         $transaction = Transaction::findOrFail($id);
 
-        if ((int) $transaction->user_id !== (int) $request->user()->id) {
+        if ((int) $transaction->user_id !== (int) $request->user()->id && !$request->user()->canViewAllTransactions()) {
             abort(403);
         }
 
@@ -254,9 +254,9 @@ class TransactionController extends Controller
      */
     public function destroy(Request $request, Transaction $transaction, TransactionService $transactionService)
     {
-        /* if ((int) $transaction->user_id !== (int) $request->user()->id) {
+        if (!$request->user()->isAdmin() && (int) $transaction->user_id !== (int) $request->user()->id && !$transaction->canBeManagedBy($request->user())) {
             return response()->json(['message' => 'You do not have permission to delete this transaction'], 403);
-        } */
+        }
 
         try {
             $transactionService->deleteTransaction($transaction);

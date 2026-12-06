@@ -35,7 +35,10 @@ Route::middleware(['auth'])->group(function () {
             $query->where('type', $request->type);
         }
 
-        if ($request->user) {
+        $canViewAllTransactions = auth()->user()->canViewAllTransactions();
+        if (!$canViewAllTransactions) {
+            $query->where('user_id', auth()->id());
+        } elseif ($request->user) {
             $query->where('user_id', $request->user);
         }
 
@@ -59,7 +62,7 @@ Route::middleware(['auth'])->group(function () {
         $filters = [
             'search' => $request->search,
             'type' => $request->type,
-            'user' => $request->user,
+            'user' => $canViewAllTransactions ? $request->user : auth()->id(),
             'account' => $request->account,
             'from' => $request->from,
             'to' => $request->to,
@@ -78,7 +81,11 @@ Route::middleware(['auth'])->group(function () {
     });
 
     Route::get('/transactions/{transaction}/receipt', function (App\Models\Transaction $transaction) {
-        if (!auth()->user()->is_admin && !$transaction->canBeManagedBy(auth()->id()) && $transaction->user_id !== auth()->id()) {
+        if (
+            !auth()->user()->canViewAllTransactions()
+            && !$transaction->canBeManagedBy(auth()->id())
+            && $transaction->user_id !== auth()->id()
+        ) {
             abort(403);
         }
 

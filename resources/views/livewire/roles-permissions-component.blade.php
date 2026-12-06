@@ -9,6 +9,8 @@ use Illuminate\Support\Facades\Auth;
 
 new class extends Component {
     public $rolePermissions = []; // maps role name => array of checked permission names
+    public $userDirectPermissions = []; // maps user id => array of direct permission names
+    public ?int $managingUserId = null;
 
     public function mount(RolePermissionService $service)
     {
@@ -23,9 +25,22 @@ new class extends Component {
         if ($roles->isEmpty()) {
             $service->seedFromEnums();
             $roles = $service->getRoles();
+        } else {
+            $service->ensureEnumPermissionsExist();
+            $roles = $service->getRoles();
         }
         foreach ($roles as $role) {
             $this->rolePermissions[$role->name] = $role->permissions->pluck('name')->toArray();
+        }
+
+        $this->loadUserDirectPermissions();
+    }
+
+    public function loadUserDirectPermissions(): void
+    {
+        $this->userDirectPermissions = [];
+        foreach (User::with('permissions')->get() as $user) {
+            $this->userDirectPermissions[$user->id] = $user->permissions->pluck('name')->toArray();
         }
     }
 
@@ -73,15 +88,61 @@ new class extends Component {
         $user->is_admin = ($roleName === 'admin');
         $user->save();
 
+        if ($this->managingUserId === $user->id && $user->is_admin) {
+            $this->managingUserId = null;
+        }
+
         session()->flash('roles-message', "Role updated for {$user->name} to '{$roleName}'.");
+    }
+
+    public function openUserPermissionsModal(int $userId)
+    {
+        if (!Auth::user()->is_admin)
+            abort(403);
+
+        $user = User::with('permissions')->findOrFail($userId);
+        $this->managingUserId = $user->id;
+        $this->userDirectPermissions[$user->id] = $user->permissions->pluck('name')->toArray();
+    }
+
+    public function closeUserPermissionsModal()
+    {
+        $this->managingUserId = null;
+    }
+
+    public function toggleUserPermission(RolePermissionService $service, int $userId, string $permissionName)
+    {
+        if (!Auth::user()->is_admin)
+            abort(403);
+
+        $user = User::findOrFail($userId);
+        $granted = $service->toggleDirectPermissionForUser($user, $permissionName);
+        $this->userDirectPermissions[$user->id] = $user->fresh()->getDirectPermissions()->pluck('name')->toArray();
+
+        $label = ucwords(str_replace('_', ' ', $permissionName));
+        $action = $granted ? 'Granted' : 'Revoked';
+        session()->flash('roles-message', "{$action} '{$label}' " . ($granted ? 'for' : 'from') . " {$user->name}.");
     }
 
     public function with(RolePermissionService $service)
     {
+        $users = User::with(['roles.permissions', 'permissions'])->orderBy('name', 'asc')->get();
+        $managingUser = $this->managingUserId ? $users->firstWhere('id', $this->managingUserId) : null;
+
         return [
             'roles' => $service->getRoles(),
             'permissions' => $service->getPermissions(),
-            'users' => User::orderBy('name', 'asc')->get(),
+            'users' => $users,
+            'managingUser' => $managingUser,
+            'permissionDescriptions' => [
+                'view_dashboard' => 'View personal dashboard summaries and charts.',
+                'manage_transactions' => 'Create, edit, and delete transactions on owned accounts.',
+                'manage_accounts' => 'Create, edit, and manage financial accounts.',
+                'manage_tags' => 'Create, rename, and delete transaction categories.',
+                'manage_members' => 'Manage workspace members and user accounts.',
+                'view_all_dashboards' => 'View workspace-wide dashboard metrics across all members.',
+                'view_all_transactions' => 'View other workspace members\' transactions in read-only mode (edit/delete remains restricted to account owners).',
+            ],
         ];
     }
 };
@@ -189,8 +250,9 @@ new class extends Component {
                                                             <p class="text-sm font-bold text-slate-800 capitalize">
                                                                 {{ str_replace('_', ' ', $permission->name) }}
                                                             </p>
-                                                            <p class="text-[11px] text-slate-500 mt-0.5">Allows user with this role to
-                                                                access related modules.</p>
+                                                            <p class="text-[11px] text-slate-500 mt-0.5">
+                                                                {{ $permissionDescriptions[$permission->name] ?? 'Allows user with this role to access related modules.' }}
+                                                            </p>
                                                         </div>
                                                     </label>
                                                 @endforeach
@@ -205,8 +267,11 @@ new class extends Component {
 
                 <!-- Users and Roles Mapping Section -->
                 <div class="border-t border-slate-100 pt-8">
-                    <h3 class="text-lg font-bold text-slate-800 mb-6">Users & Assigned Roles</h3>
-                    <div class="bg-white border border-slate-100 rounded-2xl overflow-hidden shadow-sm">
+                    <div class="mb-6">
+                        <h3 class="text-lg font-bold text-slate-800">Users, Roles & Direct Permissions</h3>
+                        <p class="text-xs text-slate-500 mt-1">Grant extra permissions to specific members (for example, allow one member to view all transactions without enabling it for everyone).</p>
+                    </div>
+                    <div class="bg-white border border-slate-100 rounded-2xl overflow-x-auto shadow-sm">
                         <table class="w-full text-left border-collapse">
                             <thead>
                                 <tr
@@ -214,15 +279,19 @@ new class extends Component {
                                     <th class="px-6 py-4">Name</th>
                                     <th class="px-6 py-4">Email</th>
                                     <th class="px-6 py-4">Current Role</th>
+                                    <th class="px-6 py-4">Direct Permissions</th>
                                     <th class="px-6 py-4 text-right">Actions</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100">
                                 @foreach($users as $user)
+                                    @php
+                                        $directPerms = $userDirectPermissions[$user->id] ?? $user->permissions->pluck('name')->toArray();
+                                    @endphp
                                     <tr class="hover:bg-slate-50/50 transition-colors">
                                         <td class="px-6 py-4 flex items-center gap-3">
                                             <div
-                                                class="h-9 w-9 rounded-full bg-slate-100 text-slate-600 flex items-center justify-center font-bold text-sm border border-slate-200/50">
+                                                class="h-9 w-9 rounded-full bg-slate-100 text-slate-600 flex items-center justify-center font-bold text-sm border border-slate-200/50 shrink-0">
                                                 {{ substr($user->name, 0, 1) }}
                                             </div>
                                             <span class="font-bold text-slate-900">{{ $user->name }}</span>
@@ -239,22 +308,45 @@ new class extends Component {
                                                     class="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-100 text-[10px] font-black uppercase rounded-lg shadow-sm">Member</span>
                                             @endif
                                         </td>
-                                        <td class="px-6 py-4 text-right">
-                                            @if($user->id !== Auth::id())
-                                                <div
-                                                    class="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 shadow-sm">
-                                                    <button wire:click="changeUserRole({{ $user->id }}, 'member')"
-                                                        class="px-3 py-1 rounded-md text-xs font-bold transition-all {{ !$user->is_admin ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-950' }}">
-                                                        Member
-                                                    </button>
-                                                    <button wire:click="changeUserRole({{ $user->id }}, 'admin')"
-                                                        class="px-3 py-1 rounded-md text-xs font-bold transition-all {{ $user->is_admin ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-950' }}">
-                                                        Admin
-                                                    </button>
+                                        <td class="px-6 py-4">
+                                            @if($user->is_admin)
+                                                <span class="text-xs text-slate-400 italic">All permissions (Admin)</span>
+                                            @elseif(!empty($directPerms))
+                                                <div class="flex flex-wrap gap-1.5">
+                                                    @foreach($directPerms as $permName)
+                                                        <span class="inline-flex items-center px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 border border-orange-200/70 text-[10px] font-bold capitalize">
+                                                            {{ str_replace('_', ' ', $permName) }}
+                                                        </span>
+                                                    @endforeach
                                                 </div>
                                             @else
-                                                <span class="text-xs text-slate-400 italic">Self Account</span>
+                                                <span class="text-xs text-slate-400">Role defaults only</span>
                                             @endif
+                                        </td>
+                                        <td class="px-6 py-4 text-right whitespace-nowrap">
+                                            <div class="inline-flex items-center justify-end gap-2">
+                                                @if(!$user->is_admin)
+                                                    <button type="button" wire:click="openUserPermissionsModal({{ $user->id }})"
+                                                        class="px-3 py-1.5 rounded-lg border border-orange-200 bg-orange-50 hover:bg-orange-100 text-orange-700 text-xs font-bold transition-all shadow-sm">
+                                                        Permissions
+                                                    </button>
+                                                @endif
+                                                @if($user->id !== Auth::id())
+                                                    <div
+                                                        class="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 shadow-sm">
+                                                        <button wire:click="changeUserRole({{ $user->id }}, 'member')"
+                                                            class="px-3 py-1 rounded-md text-xs font-bold transition-all {{ !$user->is_admin ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-950' }}">
+                                                            Member
+                                                        </button>
+                                                        <button wire:click="changeUserRole({{ $user->id }}, 'admin')"
+                                                            class="px-3 py-1 rounded-md text-xs font-bold transition-all {{ $user->is_admin ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-950' }}">
+                                                            Admin
+                                                        </button>
+                                                    </div>
+                                                @else
+                                                    <span class="text-xs text-slate-400 italic">Self Account</span>
+                                                @endif
+                                            </div>
                                         </td>
                                     </tr>
                                 @endforeach
@@ -265,4 +357,86 @@ new class extends Component {
             </div>
         </div>
     </div>
+
+    <!-- Per-User Direct Permissions Modal -->
+    @if($managingUser)
+        @php
+            $memberRolePerms = $rolePermissions['member'] ?? [];
+            $selectedUserDirectPerms = $userDirectPermissions[$managingUser->id] ?? [];
+        @endphp
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4"
+            wire:keydown.escape.window="closeUserPermissionsModal">
+            <div class="bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-xl overflow-hidden">
+                <div class="bg-slate-900 px-6 py-5 text-white flex items-center justify-between gap-4">
+                    <div>
+                        <h3 class="text-lg font-bold">Permissions for {{ $managingUser->name }}</h3>
+                        <p class="text-xs text-slate-400 mt-0.5">{{ $managingUser->email }} &middot; Member</p>
+                    </div>
+                    <button type="button" wire:click="closeUserPermissionsModal"
+                        class="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition-all">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+
+                <div class="p-6 space-y-4 max-h-[70vh] overflow-y-auto">
+                    <div class="bg-slate-50 border border-slate-200/80 rounded-xl p-3.5 text-xs text-slate-600">
+                        Permissions toggled here apply <strong>only to {{ $managingUser->name }}</strong>. To restrict a permission to specific members, leave it unchecked under the <strong>Member</strong> role card above and enable it only for the members you choose.
+                    </div>
+
+                    <div class="space-y-2.5">
+                        @foreach($permissions as $permission)
+                            @php
+                                $isDirect = in_array($permission->name, $selectedUserDirectPerms);
+                                $isInherited = in_array($permission->name, $memberRolePerms);
+                            @endphp
+                            <label
+                                class="flex items-start gap-3 p-3.5 rounded-xl border transition-all {{ $isInherited && !$isDirect ? 'bg-slate-50 border-slate-200 cursor-not-allowed opacity-85' : 'bg-white hover:bg-slate-50 border-slate-200/80 cursor-pointer' }}">
+                                <input type="checkbox"
+                                    @if(!$isInherited || $isDirect)
+                                        wire:click="toggleUserPermission({{ $managingUser->id }}, '{{ $permission->name }}')"
+                                    @endif
+                                    @checked($isDirect || $isInherited)
+                                    @disabled($isInherited && !$isDirect)
+                                    class="mt-0.5 rounded border-slate-300 text-orange-600 focus:ring-orange-500">
+                                <div class="flex-1 min-w-0">
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <p class="text-sm font-bold text-slate-800 capitalize">
+                                            {{ str_replace('_', ' ', $permission->name) }}
+                                        </p>
+                                        @if($isDirect)
+                                            <span class="px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 border border-orange-200 text-[10px] font-bold uppercase">
+                                                Direct
+                                            </span>
+                                        @endif
+                                        @if($isInherited)
+                                            <span class="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold uppercase">
+                                                From Member Role
+                                            </span>
+                                        @endif
+                                    </div>
+                                    <p class="text-[11px] text-slate-500 mt-0.5">
+                                        {{ $permissionDescriptions[$permission->name] ?? 'Allows user to access related modules.' }}
+                                    </p>
+                                    @if($isInherited && !$isDirect)
+                                        <p class="text-[10px] text-amber-600 font-medium mt-1">
+                                            Inherited from the Member role — uncheck it on the Member role card above to manage per user.
+                                        </p>
+                                    @endif
+                                </div>
+                            </label>
+                        @endforeach
+                    </div>
+                </div>
+
+                <div class="px-6 py-4 bg-slate-50 border-t border-slate-100 flex justify-end">
+                    <button type="button" wire:click="closeUserPermissionsModal"
+                        class="px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all">
+                        Done
+                    </button>
+                </div>
+            </div>
+        </div>
+    @endif
 </div>
