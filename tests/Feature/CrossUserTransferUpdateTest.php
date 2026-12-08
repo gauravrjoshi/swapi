@@ -30,16 +30,15 @@ class CrossUserTransferUpdateTest extends TestCase
             'account_type' => 'salary',
         ]);
 
-        // P&S belongs primarily to Latika, jointly held with Gaurav
+        // SBI belongs solely to Latika (separate owner -> 2-leg cross-user transfer)
         $ps = app(AccountService::class)->createAccount([
-            'name' => 'P&S',
+            'name' => 'Latika SBI',
             'initial_balance' => 1000,
             'user_id' => $latika->id,
             'account_type' => 'savings',
-            'holder_ids' => [$latika->id, $gaurav->id],
         ]);
 
-        // 1. Gaurav creates a transfer of 11050 from IDFC -> P&S
+        // 1. Gaurav creates a transfer of 11050 from IDFC -> Latika SBI (disjoint owners)
         $this->actingAs($gaurav);
         $debitTx = app(TransactionService::class)->createTransaction([
             'type' => 'transfer',
@@ -60,8 +59,8 @@ class CrossUserTransferUpdateTest extends TestCase
         $this->assertEquals(38950.0, (float) $idfc->fresh()->balance);
         $this->assertEquals(12050.0, (float) $ps->fresh()->balance);
 
-        // 2. Edit from the RECEIVED (credit) transaction via Livewire form (as Gaurav, co-holder of P&S)
-        $this->actingAs($gaurav);
+        // 2. Edit from the RECEIVED (credit) transaction via Livewire form (as Latika)
+        $this->actingAs($latika);
         Volt::test('transaction-form-component', ['isModal' => true])
             ->call('loadTransaction', $creditTx->id)
             ->assertSet('entries.0.type', 'transfer')
@@ -291,5 +290,57 @@ class CrossUserTransferUpdateTest extends TestCase
             ->call('addEntry')
             ->assertSet('entries.1.date', '2026-12-30')
             ->assertSet('entries.1.account_id', $idfc->id);
+    }
+
+    public function test_transfer_to_own_joint_account_creates_single_transfer_row_visible_to_all_holders()
+    {
+        $gaurav = User::factory()->create(['name' => 'Gaurav', 'unid' => 'ws-joint-trf']);
+        $latika = User::factory()->create(['name' => 'Latika', 'unid' => 'ws-joint-trf']);
+
+        $idfc = Account::create([
+            'name' => 'IDFC (Salary Account)',
+            'balance' => 50000,
+            'initial_balance' => 50000,
+            'user_id' => $gaurav->id,
+            'account_type' => 'salary',
+        ]);
+
+        // P&S primary owner is Latika, but Gaurav is a Joint co-holder
+        $psJoint = app(AccountService::class)->createAccount([
+            'name' => 'P&S',
+            'initial_balance' => 1000,
+            'user_id' => $latika->id,
+            'account_type' => 'savings',
+            'holder_ids' => [$latika->id, $gaurav->id],
+        ]);
+
+        // Gaurav transfers from IDFC -> Joint P&S: must create ONE single 'transfer' row (not debit+credit split)
+        $this->actingAs($gaurav);
+        $tx = app(TransactionService::class)->createTransaction([
+            'type' => 'transfer',
+            'from_account_id' => $idfc->id,
+            'to_account_id' => $psJoint->id,
+            'amount' => 11050,
+            'date' => '2026-12-05',
+            'time' => '08:35:00',
+            'description' => 'For Rent',
+            'tag' => 'Transfer',
+        ]);
+
+        $this->assertEquals('transfer', $tx->type);
+        $this->assertEquals(1, Transaction::count());
+        $this->assertEquals(38950.0, (float) $idfc->fresh()->balance);
+        $this->assertEquals(12050.0, (float) $psJoint->fresh()->balance);
+        $this->assertEquals(38950.0, (float) $tx->from_account_running_balance);
+        $this->assertEquals(12050.0, (float) $tx->to_account_running_balance);
+
+        // Both Gaurav and Latika can see and manage this single Transfer row
+        $this->assertTrue($tx->canBeManagedBy($gaurav));
+        $this->assertTrue($tx->canBeManagedBy($latika));
+
+        $this->actingAs($latika);
+        Volt::test('all-transactions-component')
+            ->assertSee('For Rent')
+            ->assertSee('IDFC (Salary Account) &rarr; P&amp;S', false);
     }
 }

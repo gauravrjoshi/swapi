@@ -55,9 +55,9 @@ class TransactionService
                 }
 
                 if (!empty($data['from_account_id']) && !empty($data['to_account_id'])) {
-                    $fromAccount = Account::withTrashed()->find($data['from_account_id']);
-                    $toAccount = Account::withTrashed()->find($data['to_account_id']);
-                    if ($fromAccount && $toAccount && (int) $fromAccount->user_id !== (int) $toAccount->user_id) {
+                    $fromAccount = Account::withTrashed()->with('holders')->find($data['from_account_id']);
+                    $toAccount = Account::withTrashed()->with('holders')->find($data['to_account_id']);
+                    if ($fromAccount && $toAccount && $this->isCrossUserTransfer($fromAccount, $toAccount)) {
                         $isCrossUserTransfer = true;
                     }
                 }
@@ -177,6 +177,19 @@ class TransactionService
 
             return $transaction;
         });
+    }
+
+    /**
+     * A transfer is cross-user (split into 2 linked debit/credit rows) ONLY when the source
+     * and destination accounts have no shared holders. If a user transfers between their own
+     * personal account and a Joint Account they co-hold, it stays a single Transfer record.
+     */
+    protected function isCrossUserTransfer(Account $fromAccount, Account $toAccount): bool
+    {
+        $fromHolders = $fromAccount->getAllHolderIds();
+        $toHolders = $toAccount->getAllHolderIds();
+
+        return empty(array_intersect($fromHolders, $toHolders));
     }
 
     /**
@@ -311,9 +324,9 @@ class TransactionService
             }
 
             if ($newType === 'transfer' && !empty($newFromAccountId) && !empty($newToAccountId)) {
-                $fromAccount = Account::withTrashed()->find($newFromAccountId);
-                $toAccount = Account::withTrashed()->find($newToAccountId);
-                if ($fromAccount && $toAccount && (int) $fromAccount->user_id !== (int) $toAccount->user_id) {
+                $fromAccount = Account::withTrashed()->with('holders')->find($newFromAccountId);
+                $toAccount = Account::withTrashed()->with('holders')->find($newToAccountId);
+                if ($fromAccount && $toAccount && $this->isCrossUserTransfer($fromAccount, $toAccount)) {
                     $isCrossUserTransfer = true;
                 }
             }
