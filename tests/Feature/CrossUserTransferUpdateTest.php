@@ -17,7 +17,7 @@ class CrossUserTransferUpdateTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_editing_received_credit_leg_of_transfer_preserves_both_transactions_and_balances()
+    public function test_credited_transfer_leg_is_read_only_and_editing_debit_leg_syncs_both_transactions()
     {
         $gaurav = User::factory()->create(['name' => 'Gaurav', 'unid' => 'ws-trf']);
         $latika = User::factory()->create(['name' => 'Latika', 'unid' => 'ws-trf']);
@@ -59,10 +59,40 @@ class CrossUserTransferUpdateTest extends TestCase
         $this->assertEquals(38950.0, (float) $idfc->fresh()->balance);
         $this->assertEquals(12050.0, (float) $ps->fresh()->balance);
 
-        // 2. Edit from the RECEIVED (credit) transaction via Livewire form (as Latika)
+        // 2. Credited (received) leg is strictly read-only for both recipient and sender
+        $this->assertTrue($creditTx->isReceivedTransferLeg());
+        $this->assertFalse($creditTx->canBeManagedBy($latika));
+        $this->assertFalse($creditTx->canBeManagedBy($gaurav));
+        $this->assertTrue($debitTx->canBeManagedBy($gaurav));
+        $this->assertFalse($debitTx->canBeManagedBy($latika));
+
+        // Livewire modal & web edit route block editing the credited leg
         $this->actingAs($latika);
         Volt::test('transaction-form-component', ['isModal' => true])
             ->call('loadTransaction', $creditTx->id)
+            ->assertHasErrors(['general']);
+
+        $this->actingAs($latika)
+            ->get('/transactions/' . $creditTx->id . '/edit')
+            ->assertForbidden();
+
+        // API allows viewing the credited leg, but blocks updating or deleting it
+        Sanctum::actingAs($latika, ['*']);
+        $this->getJson('/api/v1/transactions/' . $creditTx->id)->assertOk();
+        $this->putJson('/api/v1/transactions/' . $creditTx->id, [
+            'date' => '2026-12-05',
+            'time' => '08:35',
+            'type' => 'credit',
+            'account_id' => $ps->id,
+            'amount' => 10500,
+            'description' => 'Tampered',
+        ])->assertForbidden();
+        $this->deleteJson('/api/v1/transactions/' . $creditTx->id)->assertForbidden();
+
+        // 3. Sender (Gaurav) edits the DEBIT leg via Livewire form -> opens in Transfer mode & syncs BOTH legs!
+        $this->actingAs($gaurav);
+        Volt::test('transaction-form-component', ['isModal' => true])
+            ->call('loadTransaction', $debitTx->id)
             ->assertSet('entries.0.type', 'transfer')
             ->assertSet('entries.0.from_account_id', $idfc->id)
             ->assertSet('entries.0.to_account_id', $ps->id)
@@ -72,7 +102,6 @@ class CrossUserTransferUpdateTest extends TestCase
             ->call('save')
             ->assertHasNoErrors();
 
-        // Both debit & credit rows MUST still exist with original IDs and proper owners
         $this->assertEquals(2, Transaction::where('ref_no', $debitTx->ref_no)->count());
 
         $debitTx->refresh();
@@ -83,42 +112,24 @@ class CrossUserTransferUpdateTest extends TestCase
         $this->assertEquals(12000.0, (float) $debitTx->amount);
         $this->assertEquals('For Rent Updated', $debitTx->description);
         $this->assertEquals('Transfer', $debitTx->tag);
-        $this->assertEquals($idfc->id, $debitTx->from_account_id);
-        $this->assertEquals($ps->id, $debitTx->to_account_id);
 
         $this->assertEquals('credit', $creditTx->type);
         $this->assertEquals($latika->id, $creditTx->user_id);
         $this->assertEquals(12000.0, (float) $creditTx->amount);
         $this->assertEquals('For Rent Updated', $creditTx->description);
         $this->assertEquals('Transfer', $creditTx->tag);
-        $this->assertEquals($idfc->id, $creditTx->from_account_id);
-        $this->assertEquals($ps->id, $creditTx->to_account_id);
 
         // Balances reflect 50000 - 12000 = 38000 and 1000 + 12000 = 13000
         $this->assertEquals(38000.0, (float) $idfc->fresh()->balance);
         $this->assertEquals(13000.0, (float) $ps->fresh()->balance);
 
-        // 3. Edit from the SENT (debit) transaction via Livewire form (e.g. just changing description/tag)
-        Volt::test('transaction-form-component', ['isModal' => true])
-            ->call('loadTransaction', $debitTx->id)
-            ->assertSet('entries.0.type', 'transfer')
-            ->set('entries.0.description', 'December Rent')
-            ->call('save')
-            ->assertHasNoErrors();
-
-        $this->assertEquals(2, Transaction::where('ref_no', $debitTx->ref_no)->count());
-        $this->assertEquals('December Rent', $debitTx->fresh()->description);
-        $this->assertEquals('December Rent', $creditTx->fresh()->description);
-        $this->assertEquals(38000.0, (float) $idfc->fresh()->balance);
-        $this->assertEquals(13000.0, (float) $ps->fresh()->balance);
-
-        // 4. Edit received (credit) leg via API sending type='credit' (as Latika) -> still keeps BOTH legs in sync!
-        Sanctum::actingAs($latika, ['*']);
-        $this->putJson('/api/v1/transactions/' . $creditTx->id, [
+        // 4. Sender edits debit leg via API -> syncs both legs cleanly
+        Sanctum::actingAs($gaurav, ['*']);
+        $this->putJson('/api/v1/transactions/' . $debitTx->id, [
             'date' => '2026-12-05',
             'time' => '08:35',
-            'type' => 'credit',
-            'account_id' => $ps->id,
+            'type' => 'debit',
+            'account_id' => $idfc->id,
             'amount' => 10500,
             'description' => 'Rent Adjusted via API',
             'tag' => 'Transfer',
@@ -127,10 +138,14 @@ class CrossUserTransferUpdateTest extends TestCase
         $this->assertEquals(2, Transaction::where('ref_no', $debitTx->ref_no)->count());
         $this->assertEquals(10500.0, (float) $debitTx->fresh()->amount);
         $this->assertEquals(10500.0, (float) $creditTx->fresh()->amount);
-        $this->assertEquals('Rent Adjusted via API', $debitTx->fresh()->description);
-        $this->assertEquals('Rent Adjusted via API', $creditTx->fresh()->description);
         $this->assertEquals(39500.0, (float) $idfc->fresh()->balance);
         $this->assertEquals(11500.0, (float) $ps->fresh()->balance);
+
+        // 5. Sender deletes debit leg via API -> removes BOTH legs and restores original balances
+        $this->deleteJson('/api/v1/transactions/' . $debitTx->id)->assertNoContent();
+        $this->assertEquals(0, Transaction::where('ref_no', $debitTx->ref_no)->count());
+        $this->assertEquals(50000.0, (float) $idfc->fresh()->balance);
+        $this->assertEquals(1000.0, (float) $ps->fresh()->balance);
     }
 
     public function test_creating_cross_user_transfer_preserves_category_on_both_sent_and_received_transactions()

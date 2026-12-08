@@ -21,13 +21,17 @@ Route::middleware(['auth'])->group(function () {
     });
 
     Route::get('/transactions/download', function (Illuminate\Http\Request $request) {
-        $query = App\Models\Transaction::with(['mainAccount', 'fromAccount', 'toAccount', 'user'])->latest();
+        $query = App\Models\Transaction::with(['mainAccount', 'fromAccount', 'toAccount', 'user', 'splits'])->latest();
 
         if ($request->search) {
             $query->where(function ($q) use ($request) {
                 $q->where('description', 'like', '%' . $request->search . '%')
                     ->orWhere('transaction_details', 'like', '%' . $request->search . '%')
-                    ->orWhere('tag', 'like', '%' . $request->search . '%');
+                    ->orWhere('tag', 'like', '%' . $request->search . '%')
+                    ->orWhereHas('splits', function ($sq) use ($request) {
+                        $sq->where('tag', 'like', '%' . $request->search . '%')
+                            ->orWhere('note', 'like', '%' . $request->search . '%');
+                    });
             });
         }
 
@@ -82,7 +86,10 @@ Route::middleware(['auth'])->group(function () {
         if ($request->tag) {
             $tags = array_values(array_filter(array_map('trim', explode('||', (string) $request->tag))));
             if (!empty($tags)) {
-                $query->whereIn('tag', $tags);
+                $query->where(function ($q) use ($tags) {
+                    $q->whereIn('tag', $tags)
+                        ->orWhereHas('splits', fn ($sq) => $sq->whereIn('tag', $tags));
+                });
             }
         }
 
@@ -113,6 +120,13 @@ Route::middleware(['auth'])->group(function () {
     });
 
     Route::get('/transactions/{transaction}/edit', function (App\Models\Transaction $transaction) {
+        if ($transaction->isReceivedTransferLeg()) {
+            abort(403, 'Credited transfer entries are read-only. Please edit from the sender\'s debit transaction.');
+        }
+        if (!$transaction->canBeManagedBy(auth()->id())) {
+            abort(403, 'You do not have permission to edit this transaction.');
+        }
+
         return view('transaction_page', ['transaction' => $transaction]);
     });
 

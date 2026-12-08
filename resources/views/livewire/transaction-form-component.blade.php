@@ -43,10 +43,15 @@ new class extends Component {
         }
 
         if ($transaction) {
+            if ($transaction->isReceivedTransferLeg()) {
+                abort(403, 'Credited transfer entries are read-only. Please edit from the sender\'s debit transaction.');
+            }
             // Check if user can manage this transaction
             if (!$transaction->canBeManagedBy(Auth::id())) {
                 abort(403, 'You do not have permission to edit this transaction.');
             }
+
+            $transaction->loadMissing('splits');
 
             $this->transactionId = $transaction->id;
             $media = $transaction->getFirstMedia('receipt');
@@ -55,6 +60,7 @@ new class extends Component {
             $this->removeExistingReceipt = false;
 
             $isTransferEdit = $transaction->type === 'transfer' || $transaction->isLinkedTransferLeg();
+            $hasExistingSplits = !$isTransferEdit && $transaction->splits->isNotEmpty();
 
             $entry = [
                 'type' => $isTransferEdit ? 'transfer' : $transaction->type,
@@ -65,7 +71,15 @@ new class extends Component {
                 'tag' => $transaction->tag,
                 'account_id' => '',
                 'from_account_id' => '',
-                'to_account_id' => ''
+                'to_account_id' => '',
+                'is_split' => $hasExistingSplits,
+                'splits' => $hasExistingSplits
+                    ? $transaction->splits->map(fn ($s) => [
+                        'tag' => (string) ($s->tag ?? ''),
+                        'amount' => (string) $s->amount,
+                        'note' => (string) ($s->note ?? ''),
+                    ])->values()->all()
+                    : [],
             ];
 
             if ($isTransferEdit) {
@@ -88,9 +102,13 @@ new class extends Component {
             $id = $id['id'];
         }
 
-        $transaction = Transaction::find($id);
+        $transaction = Transaction::with('splits')->find($id);
 
         if ($transaction) {
+            if ($transaction->isReceivedTransferLeg()) {
+                $this->addError('general', 'Credited transfer entries are read-only. Please edit from the sender\'s debit transaction.');
+                return;
+            }
             if (!$transaction->canBeManagedBy(Auth::id())) {
                 $this->addError('general', 'You do not have permission to edit this transaction.');
                 return;
@@ -104,6 +122,7 @@ new class extends Component {
             $this->removeExistingReceipt = false;
 
             $isTransferEdit = $transaction->type === 'transfer' || $transaction->isLinkedTransferLeg();
+            $hasExistingSplits = !$isTransferEdit && $transaction->splits->isNotEmpty();
 
             $entry = [
                 'type' => $isTransferEdit ? 'transfer' : $transaction->type,
@@ -114,7 +133,15 @@ new class extends Component {
                 'tag' => $transaction->tag,
                 'account_id' => '',
                 'from_account_id' => '',
-                'to_account_id' => ''
+                'to_account_id' => '',
+                'is_split' => $hasExistingSplits,
+                'splits' => $hasExistingSplits
+                    ? $transaction->splits->map(fn ($s) => [
+                        'tag' => (string) ($s->tag ?? ''),
+                        'amount' => (string) $s->amount,
+                        'note' => (string) ($s->note ?? ''),
+                    ])->values()->all()
+                    : [],
             ];
 
             if ($isTransferEdit) {
@@ -191,7 +218,99 @@ new class extends Component {
             'tag' => '',
             'date' => $this->presetDate ?: $now->format('Y-m-d'),
             'time' => $now->format('H:i'),
+            'is_split' => false,
+            'splits' => [],
         ];
+    }
+
+    public function enableSplit(int $index): void
+    {
+        if (!isset($this->entries[$index]) || ($this->entries[$index]['type'] ?? '') === 'transfer') {
+            return;
+        }
+
+        $this->entries[$index]['is_split'] = true;
+
+        if (empty($this->entries[$index]['splits'])) {
+            $existingTag = (string) ($this->entries[$index]['tag'] ?? '');
+            $this->entries[$index]['splits'] = [
+                ['tag' => $existingTag, 'amount' => '', 'note' => ''],
+                ['tag' => '', 'amount' => '', 'note' => ''],
+            ];
+        }
+    }
+
+    public function disableSplit(int $index): void
+    {
+        if (!isset($this->entries[$index])) {
+            return;
+        }
+
+        $firstTag = $this->entries[$index]['splits'][0]['tag'] ?? '';
+        if ($firstTag !== '' && empty($this->entries[$index]['tag'])) {
+            $this->entries[$index]['tag'] = $firstTag;
+        }
+
+        $this->entries[$index]['is_split'] = false;
+        $this->entries[$index]['splits'] = [];
+    }
+
+    public function addSplitRow(int $index): void
+    {
+        if (!isset($this->entries[$index])) {
+            return;
+        }
+
+        $total = (float) ($this->entries[$index]['amount'] ?: 0);
+        $allocated = collect($this->entries[$index]['splits'] ?? [])->sum(fn ($s) => (float) ($s['amount'] ?: 0));
+        $remaining = round($total - $allocated, 2);
+
+        $this->entries[$index]['splits'][] = [
+            'tag' => '',
+            'amount' => $remaining > 0 ? number_format($remaining, 2, '.', '') : '',
+            'note' => '',
+        ];
+    }
+
+    public function removeSplitRow(int $index, int $splitIndex): void
+    {
+        if (!isset($this->entries[$index]['splits'][$splitIndex])) {
+            return;
+        }
+
+        if (count($this->entries[$index]['splits']) <= 2) {
+            return;
+        }
+
+        unset($this->entries[$index]['splits'][$splitIndex]);
+        $this->entries[$index]['splits'] = array_values($this->entries[$index]['splits']);
+    }
+
+    public function fillRemainingSplit(int $index, int $splitIndex): void
+    {
+        if (!isset($this->entries[$index]['splits'][$splitIndex])) {
+            return;
+        }
+
+        $total = (float) ($this->entries[$index]['amount'] ?: 0);
+        $otherSum = 0.0;
+        foreach ($this->entries[$index]['splits'] as $i => $s) {
+            if ($i !== $splitIndex) {
+                $otherSum += (float) ($s['amount'] ?: 0);
+            }
+        }
+
+        $remaining = round($total - $otherSum, 2);
+        if ($remaining > 0) {
+            $this->entries[$index]['splits'][$splitIndex]['amount'] = number_format($remaining, 2, '.', '');
+        }
+    }
+
+    public function selectSplitTag(string $tagName, int $index, int $splitIndex): void
+    {
+        if (isset($this->entries[$index]['splits'][$splitIndex])) {
+            $this->entries[$index]['splits'][$splitIndex]['tag'] = $tagName;
+        }
     }
 
     public function removeEntry($index)
@@ -266,10 +385,51 @@ new class extends Component {
                     $this->addError("entries.{$index}.account_id", 'You can only add transactions to your own or joint accounts.');
                     return;
                 }
+
+                if (!empty($entry['is_split'])) {
+                    $splits = is_array($entry['splits'] ?? null) ? $entry['splits'] : [];
+                    if (count($splits) < 2) {
+                        $this->addError("entries.{$index}.splits", 'Please add at least 2 split lines or switch back to a single category.');
+                        return;
+                    }
+
+                    $splitSum = 0.0;
+                    foreach ($splits as $sIdx => $split) {
+                        $sTag = trim((string) ($split['tag'] ?? ''));
+                        $sAmt = (float) ($split['amount'] ?? 0);
+                        if ($sTag === '') {
+                            $this->addError("entries.{$index}.splits.{$sIdx}.tag", 'Select a category for each split.');
+                            return;
+                        }
+                        if ($sAmt <= 0) {
+                            $this->addError("entries.{$index}.splits.{$sIdx}.amount", 'Enter an amount greater than 0.');
+                            return;
+                        }
+                        $splitSum += $sAmt;
+                    }
+
+                    $txTotal = round((float) $entry['amount'], 2);
+                    $splitSum = round($splitSum, 2);
+                    if (abs($splitSum - $txTotal) > 0.01) {
+                        $diff = round($txTotal - $splitSum, 2);
+                        $diffText = $diff > 0
+                            ? 'Remaining: ₹' . number_format($diff, 2)
+                            : 'Over by: ₹' . number_format(abs($diff), 2);
+                        $this->addError(
+                            "entries.{$index}.splits",
+                            'Split total (₹' . number_format($splitSum, 2) . ') must equal transaction amount (₹' . number_format($txTotal, 2) . '). ' . $diffText
+                        );
+                        return;
+                    }
+                }
             }
         }
 
         $entriesToSave = array_map(function ($entry) {
+            $isSplit = !empty($entry['is_split']) && ($entry['type'] ?? '') !== 'transfer';
+            $rawSplits = $isSplit && is_array($entry['splits'] ?? null) ? $entry['splits'] : [];
+            unset($entry['is_split'], $entry['splits']);
+
             foreach ($entry as $key => $value) {
                 if ($value === '') {
                     $entry[$key] = null;
@@ -278,8 +438,13 @@ new class extends Component {
             if ($entry['type'] !== 'transfer') {
                 $entry['from_account_id'] = null;
                 $entry['to_account_id'] = null;
+                $entry['splits'] = $isSplit ? array_values($rawSplits) : [];
+                if ($isSplit) {
+                    $entry['tag'] = null;
+                }
             } else {
                 $entry['account_id'] = null;
+                $entry['splits'] = [];
             }
             return $entry;
         }, $this->entries);
@@ -417,6 +582,11 @@ new class extends Component {
                     'is_joint' => (bool) $a->is_joint,
                     'type' => (string) ($a->account_type ?? 'general'),
                     'balance' => number_format((float) $a->balance, 2),
+                ])->values();
+
+                $allSplitTagOptions = app(\App\Services\TagService::class)->getTags(Auth::id())->map(fn ($t) => [
+                    'name' => (string) $t->name,
+                    'color' => (string) ($t->color ?? '#6366f1'),
                 ])->values();
             @endphp
 
@@ -572,7 +742,7 @@ new class extends Component {
                                             'text-emerald-500': currentType === 'credit',
                                             'text-[#56b6e9]': currentType === 'transfer'
                                         }">₹</span>
-                                    <input type="number" step="0.01" x-ref="amountInput" wire:model="entries.{{ $index }}.amount" required
+                                    <input type="number" step="0.01" x-ref="amountInput" wire:model.live.debounce.200ms="entries.{{ $index }}.amount" required
                                         class="w-full h-[52px] pl-10 pr-4 bg-white border border-slate-200 rounded-2xl focus:bg-white focus:ring-4 transition-all font-black text-lg shadow-xs outline-none tabular-nums"
                                         :class="{
                                             'text-rose-600 focus:ring-rose-50 focus:border-rose-500': currentType === 'debit',
@@ -614,10 +784,35 @@ new class extends Component {
                         <!-- Row 2: Category & Account(s) -->
                         <div class="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
                             <!-- Tag / Category -->
+                            @php $entryIsSplit = !empty($entries[$index]['is_split']) && ($entries[$index]['type'] ?? '') !== 'transfer'; @endphp
                             <div class="space-y-2" :class="currentType === 'transfer' ? 'md:col-span-4' : 'md:col-span-6'">
-                                <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
-                                    Category
-                                </label>
+                                <div class="flex items-center justify-between gap-2 ml-1">
+                                    <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest">
+                                        Category
+                                    </label>
+                                    <div x-show="currentType !== 'transfer'" style="display: none;">
+                                        @if($entryIsSplit)
+                                            <button type="button" wire:click="disableSplit({{ $index }})"
+                                                class="text-[11px] font-bold text-slate-500 hover:text-rose-600 transition-colors cursor-pointer">
+                                                Use Single Category
+                                            </button>
+                                        @else
+                                            <button type="button" wire:click="enableSplit({{ $index }})"
+                                                class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-600 text-[11px] font-bold transition-colors cursor-pointer">
+                                                <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+                                                </svg>
+                                                Split Category
+                                            </button>
+                                        @endif
+                                    </div>
+                                </div>
+                                @if($entryIsSplit)
+                                    <div class="h-[52px] px-4 bg-indigo-50/70 border border-indigo-200 rounded-2xl flex items-center justify-between text-xs font-bold text-indigo-700">
+                                        <span>Split across {{ count($entries[$index]['splits'] ?? []) }} categories below</span>
+                                        <span class="px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10px] font-black uppercase">Split</span>
+                                    </div>
+                                @else
                                 <div class="relative" x-data="{ 
                                                     open: false,
                                                     focusSearch() {
@@ -705,6 +900,7 @@ new class extends Component {
                                         </div>
                                     </div>
                                 </div>
+                                @endif
                                 @error("entries.$index.tag") <span
                                 class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span> @enderror
                             </div>
@@ -958,6 +1154,165 @@ new class extends Component {
                                 @enderror
                             </div>
                         </div>
+
+                        <!-- Split Category Breakdown Panel (when Split is enabled on Expense or Income) -->
+                        @if($entryIsSplit)
+                            @php
+                                $txTotalAmt = round((float) ($entries[$index]['amount'] ?: 0), 2);
+                                $splitsList = $entries[$index]['splits'] ?? [];
+                                $allocatedAmt = round(collect($splitsList)->sum(fn ($s) => (float) ($s['amount'] ?: 0)), 2);
+                                $remainingAmt = round($txTotalAmt - $allocatedAmt, 2);
+                            @endphp
+                            <div class="bg-white rounded-2xl border-2 border-indigo-100 p-5 space-y-4 shadow-xs">
+                                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                                    <div>
+                                        <p class="text-xs font-black text-slate-800 uppercase tracking-wider">Category Split Breakdown</p>
+                                        <p class="text-[11px] text-slate-500 mt-0.5">Split amounts must add up to the full transaction amount.</p>
+                                    </div>
+                                    <div class="flex items-center gap-2 text-xs font-black tabular-nums">
+                                        <span class="text-slate-500">
+                                            ₹{{ number_format($allocatedAmt, 2) }} / ₹{{ number_format($txTotalAmt, 2) }}
+                                        </span>
+                                        @if($txTotalAmt > 0 && abs($remainingAmt) <= 0.01)
+                                            <span class="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                                ✓ Balanced
+                                            </span>
+                                        @elseif($remainingAmt > 0)
+                                            <span class="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-700 border border-amber-200">
+                                                Remaining: ₹{{ number_format($remainingAmt, 2) }}
+                                            </span>
+                                        @else
+                                            <span class="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-600 border border-rose-200">
+                                                Over by ₹{{ number_format(abs($remainingAmt), 2) }}
+                                            </span>
+                                        @endif
+                                    </div>
+                                </div>
+
+                                @error("entries.$index.splits")
+                                    <div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 text-xs font-bold">
+                                        {{ $message }}
+                                    </div>
+                                @enderror
+
+                                <div class="space-y-3">
+                                    @foreach($splitsList as $sIdx => $splitRow)
+                                        <div wire:key="split-row-{{ $index }}-{{ $sIdx }}"
+                                            class="grid grid-cols-1 md:grid-cols-12 gap-3 items-start bg-slate-50/70 p-3 rounded-xl border border-slate-200/70">
+                                            <!-- Split Category Searchable Picker -->
+                                            <div class="md:col-span-5 space-y-1">
+                                                <div class="relative"
+                                                    x-data="{
+                                                        open: false,
+                                                        query: '',
+                                                        selected: @entangle('entries.' . $index . '.splits.' . $sIdx . '.tag'),
+                                                        items: {{ \Illuminate\Support\Js::from($allSplitTagOptions) }},
+                                                        get selectedItem() {
+                                                            return this.items.find(i => i.name === this.selected) || null;
+                                                        },
+                                                        get filtered() {
+                                                            const q = this.query.trim().toLowerCase();
+                                                            if (!q) return this.items;
+                                                            return this.items.filter(i => i.name.toLowerCase().includes(q));
+                                                        },
+                                                        choose(name) {
+                                                            this.selected = name;
+                                                            this.open = false;
+                                                            this.query = '';
+                                                        }
+                                                    }"
+                                                    @click.away="open = false"
+                                                    @keydown.escape.window="open = false">
+                                                    <button type="button"
+                                                        @click="open = !open; if (open) $nextTick(() => $refs.splitTagSearch?.focus())"
+                                                        class="w-full h-[42px] px-3 bg-white border border-slate-200 rounded-xl flex items-center justify-between text-xs font-bold cursor-pointer">
+                                                        <span class="flex items-center gap-2 truncate">
+                                                            <span x-show="selectedItem" class="h-2.5 w-2.5 rounded-full shrink-0" :style="'background-color: ' + (selectedItem?.color || '#6366f1')"></span>
+                                                            <span class="truncate" :class="selected ? 'text-slate-800' : 'text-slate-400 font-semibold'" x-text="selected || 'Select category *'"></span>
+                                                        </span>
+                                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 text-slate-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                                                        </svg>
+                                                    </button>
+                                                    <div x-show="open" x-transition
+                                                        class="absolute z-50 mt-1.5 w-full left-0 bg-white rounded-xl shadow-2xl border border-slate-200 overflow-hidden"
+                                                        style="display: none;">
+                                                        <div class="p-2 border-b border-slate-100 bg-slate-50/70">
+                                                            <input type="text" x-ref="splitTagSearch" x-model="query" @click.stop="" @keydown.enter.prevent="if (filtered.length > 0) choose(filtered[0].name)"
+                                                                placeholder="Search category..."
+                                                                class="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500">
+                                                        </div>
+                                                        <div class="max-h-48 overflow-y-auto p-1 space-y-0.5 custom-scrollbar">
+                                                            <template x-for="item in filtered" :key="'st-' + item.name">
+                                                                <button type="button" @click="choose(item.name)"
+                                                                    class="w-full px-2.5 py-2 rounded-lg text-left text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors"
+                                                                    :class="selected === item.name ? 'bg-indigo-600 text-white' : 'text-slate-700 hover:bg-slate-50'">
+                                                                    <span class="h-2.5 w-2.5 rounded-full shrink-0" :style="'background-color: ' + item.color"></span>
+                                                                    <span class="truncate" x-text="item.name"></span>
+                                                                </button>
+                                                            </template>
+                                                            <div x-show="filtered.length === 0" class="px-3 py-4 text-center text-[11px] text-slate-400 font-semibold">No matching categories</div>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                @error("entries.$index.splits.$sIdx.tag")
+                                                    <span class="text-rose-500 text-[11px] font-bold block">{{ $message }}</span>
+                                                @enderror
+                                            </div>
+
+                                            <!-- Split Amount + Fill Remaining -->
+                                            <div class="md:col-span-3 space-y-1">
+                                                <div class="relative flex items-center gap-1.5">
+                                                    <div class="relative flex-1">
+                                                        <span class="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400">₹</span>
+                                                        <input type="number" step="0.01" wire:model.live.debounce.150ms="entries.{{ $index }}.splits.{{ $sIdx }}.amount"
+                                                            placeholder="0.00"
+                                                            class="w-full h-[42px] pl-7 pr-2.5 bg-white border border-slate-200 rounded-xl text-xs font-black text-slate-900 tabular-nums focus:ring-2 focus:ring-indigo-500 outline-none">
+                                                    </div>
+                                                    @if($remainingAmt > 0 && empty($splitRow['amount']))
+                                                        <button type="button" wire:click="fillRemainingSplit({{ $index }}, {{ $sIdx }})"
+                                                            class="px-2 py-2 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 text-[10px] font-black uppercase shrink-0 cursor-pointer"
+                                                            title="Fill remaining ₹{{ number_format($remainingAmt, 2) }}">
+                                                            Fill
+                                                        </button>
+                                                    @endif
+                                                </div>
+                                                @error("entries.$index.splits.$sIdx.amount")
+                                                    <span class="text-rose-500 text-[11px] font-bold block">{{ $message }}</span>
+                                                @enderror
+                                            </div>
+
+                                            <!-- Split Optional Note + Remove -->
+                                            <div class="md:col-span-4 flex items-center gap-2">
+                                                <input type="text" wire:model="entries.{{ $index }}.splits.{{ $sIdx }}.note"
+                                                    placeholder="Item note (optional)..."
+                                                    class="flex-1 h-[42px] px-3 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-700 placeholder:text-slate-400 focus:ring-2 focus:ring-indigo-500 outline-none">
+                                                @if(count($splitsList) > 2)
+                                                    <button type="button" wire:click="removeSplitRow({{ $index }}, {{ $sIdx }})"
+                                                        class="h-[42px] w-[42px] rounded-xl bg-white border border-slate-200 text-slate-400 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                                                        title="Remove split">
+                                                        &times;
+                                                    </button>
+                                                @endif
+                                            </div>
+                                        </div>
+                                    @endforeach
+                                </div>
+
+                                <div class="flex items-center justify-between pt-1">
+                                    <button type="button" wire:click="addSplitRow({{ $index }})"
+                                        class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-colors cursor-pointer">
+                                        <span>+</span>
+                                        <span>Add Split Line</span>
+                                    </button>
+                                    @if($remainingAmt > 0)
+                                        <span class="text-[11px] font-semibold text-amber-600">
+                                            Tip: Click <strong>+ Add Split Line</strong> to auto-fill ₹{{ number_format($remainingAmt, 2) }}
+                                        </span>
+                                    @endif
+                                </div>
+                            </div>
+                        @endif
 
                         <!-- Row 3: Description & Receipt Attachment -->
                         <div class="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">

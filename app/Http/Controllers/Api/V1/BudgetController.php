@@ -20,22 +20,42 @@ class BudgetController extends Controller
         $startOfMonth = now()->startOfMonth()->toDateString();
         $endOfMonth = now()->endOfMonth()->toDateString();
 
-        foreach ($budgets as $budget) {
-            $spent = Transaction::query()
-                ->where('type', 'debit')
-                ->whereBetween('date', [$startOfMonth, $endOfMonth])
-                ->where(function ($query) use ($budget) {
-                    $query->where('tag', $budget->tag);
-                    if ($budget->tag_id !== null) {
-                        $query->orWhere('tag_id', $budget->tag_id);
-                    }
-                })
-                ->sum('amount');
+        $monthlyDebits = Transaction::with('splits')
+            ->where('type', 'debit')
+            ->whereBetween('date', [$startOfMonth, $endOfMonth])
+            ->get(['id', 'amount', 'tag', 'tag_id']);
 
-            $budget->spent = (float) $spent;
+        foreach ($budgets as $budget) {
+            $budget->spent = $this->calculateSpentForBudget($budget, $monthlyDebits);
         }
 
         return response()->json($budgets);
+    }
+
+    protected function calculateSpentForBudget(Budget $budget, $monthlyDebits): float
+    {
+        $budgetTagLower = mb_strtolower((string) $budget->tag);
+        $spent = 0.0;
+
+        foreach ($monthlyDebits as $tx) {
+            if ($tx->splits->isNotEmpty()) {
+                foreach ($tx->splits as $split) {
+                    if (
+                        mb_strtolower((string) $split->tag) === $budgetTagLower
+                        || ($budget->tag_id !== null && $split->tag_id !== null && (int) $split->tag_id === (int) $budget->tag_id)
+                    ) {
+                        $spent += (float) $split->amount;
+                    }
+                }
+            } elseif (
+                mb_strtolower((string) $tx->tag) === $budgetTagLower
+                || ($budget->tag_id !== null && $tx->tag_id !== null && (int) $tx->tag_id === (int) $budget->tag_id)
+            ) {
+                $spent += (float) $tx->amount;
+            }
+        }
+
+        return (float) $spent;
     }
 
     /**
@@ -81,18 +101,12 @@ class BudgetController extends Controller
         $startOfMonth = now()->startOfMonth()->toDateString();
         $endOfMonth = now()->endOfMonth()->toDateString();
 
-        $spent = Transaction::query()
+        $monthlyDebits = Transaction::with('splits')
             ->where('type', 'debit')
             ->whereBetween('date', [$startOfMonth, $endOfMonth])
-            ->where(function ($query) use ($budget) {
-                $query->where('tag', $budget->tag);
-                if ($budget->tag_id !== null) {
-                    $query->orWhere('tag_id', $budget->tag_id);
-                }
-            })
-            ->sum('amount');
+            ->get(['id', 'amount', 'tag', 'tag_id']);
 
-        $budget->spent = (float) $spent;
+        $budget->spent = $this->calculateSpentForBudget($budget, $monthlyDebits);
         $budget->load('user:id,name');
 
         return response()->json($budget, 201);

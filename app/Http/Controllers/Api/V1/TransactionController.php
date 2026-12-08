@@ -76,7 +76,22 @@ class TransactionController extends Controller
             'tag_id' => 'nullable|integer',
             'comment' => 'nullable|string|max:255',
             'image' => 'nullable|image|max:10240', // Max 10MB
+            'splits' => 'nullable|array',
+            'splits.*.tag' => 'nullable|string|max:50',
+            'splits.*.tag_id' => 'nullable|integer',
+            'splits.*.amount' => 'required_with:splits|numeric|min:0.01',
+            'splits.*.note' => 'nullable|string|max:255',
         ]);
+
+        if (!empty($validated['splits'])) {
+            if ($validated['type'] === 'transfer') {
+                throw ValidationException::withMessages(['splits' => 'Category splits are only supported for Expense and Income transactions.']);
+            }
+            $splitSum = round(collect($validated['splits'])->sum(fn ($s) => (float) $s['amount']), 2);
+            if (abs($splitSum - round((float) $validated['amount'], 2)) > 0.01) {
+                throw ValidationException::withMessages(['splits' => 'Split amounts must add up to the transaction amount.']);
+            }
+        }
 
         $user = $request->user();
 
@@ -137,6 +152,7 @@ class TransactionController extends Controller
         ) {
             abort(403);
         }
+        $transaction->load('splits');
         return response()->json($transaction);
     }
 
@@ -176,6 +192,12 @@ class TransactionController extends Controller
      */
     public function update(Request $request, Transaction $transaction, TransactionService $transactionService)
     {
+        if ($transaction->isReceivedTransferLeg()) {
+            return response()->json([
+                'message' => 'This credited transfer entry is read-only. Please edit it from the sender\'s debit transaction.',
+            ], 403);
+        }
+
         if ((int) $transaction->user_id !== (int) $request->user()->id && !$transaction->canBeManagedBy($request->user())) {
             return response()->json(['message' => 'You do not have permission to update this transaction'], 403);
         }
@@ -199,7 +221,22 @@ class TransactionController extends Controller
                 'tag_id' => 'nullable|integer',
                 'comment' => 'nullable|string|max:255',
                 'image' => 'nullable|image|max:10240', // Max 10MB
+                'splits' => 'nullable|array',
+                'splits.*.tag' => 'nullable|string|max:50',
+                'splits.*.tag_id' => 'nullable|integer',
+                'splits.*.amount' => 'required_with:splits|numeric|min:0.01',
+                'splits.*.note' => 'nullable|string|max:255',
             ]);
+
+            if (!empty($validated['splits'])) {
+                if ($validated['type'] === 'transfer') {
+                    throw ValidationException::withMessages(['splits' => 'Category splits are only supported for Expense and Income transactions.']);
+                }
+                $splitSum = round(collect($validated['splits'])->sum(fn ($s) => (float) $s['amount']), 2);
+                if (abs($splitSum - round((float) $validated['amount'], 2)) > 0.01) {
+                    throw ValidationException::withMessages(['splits' => 'Split amounts must add up to the transaction amount.']);
+                }
+            }
 
             $user = $request->user();
 
@@ -262,6 +299,12 @@ class TransactionController extends Controller
      */
     public function destroy(Request $request, Transaction $transaction, TransactionService $transactionService)
     {
+        if ($transaction->isReceivedTransferLeg()) {
+            return response()->json([
+                'message' => 'This credited transfer entry is read-only. Please delete it from the sender\'s debit transaction.',
+            ], 403);
+        }
+
         if (!$request->user()->isAdmin() && (int) $transaction->user_id !== (int) $request->user()->id && !$transaction->canBeManagedBy($request->user())) {
             return response()->json(['message' => 'You do not have permission to delete this transaction'], 403);
         }

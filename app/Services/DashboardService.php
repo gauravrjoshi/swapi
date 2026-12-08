@@ -251,7 +251,8 @@ class DashboardService
      */
     protected function getDebitTransactions(?int $userId, ?string $startDate, ?string $endDate): Collection
     {
-        $debitsPeriodQuery = Transaction::where('type', 'debit')
+        $debitsPeriodQuery = Transaction::with('splits')
+            ->where('type', 'debit')
             ->where(function ($q) {
                 $q->whereNull('from_account_id')
                     ->orWhereNull('to_account_id');
@@ -272,7 +273,7 @@ class DashboardService
     }
 
     /**
-     * Construct expense chart data from debit transactions and tags.
+     * Construct expense chart data from debit transactions and tags (including split lines).
      *
      * @param Collection $debitsPeriod
      * @param Collection $tags
@@ -284,43 +285,34 @@ class DashboardService
         $tagColorMap = $tags->pluck('color', 'name')->toArray();
         /** @var array<string, int|null> $tagIdMap */
         $tagIdMap = $tags->pluck('id', 'name')->toArray();
-        /** @var Collection $groupedDebits */
-        $groupedDebits = $debitsPeriod->groupBy('tag');
+
+        $totalsByTag = [];
+        foreach ($debitsPeriod as $tx) {
+            if ($tx->relationLoaded('splits') && $tx->splits->isNotEmpty()) {
+                foreach ($tx->splits as $split) {
+                    $label = ($split->tag !== null && trim((string) $split->tag) !== '') ? $split->tag : 'Uncategorized';
+                    $totalsByTag[$label] = ($totalsByTag[$label] ?? 0.0) + (float) $split->amount;
+                }
+            } else {
+                $label = ($tx->tag !== null && trim((string) $tx->tag) !== '') ? $tx->tag : 'Uncategorized';
+                $totalsByTag[$label] = ($totalsByTag[$label] ?? 0.0) + (float) $tx->amount;
+            }
+        }
 
         $expenseChartMap = [];
-        foreach ($tags as $tag) {
-            $name = $tag->name;
-            $color = $tag->color;
-            $tagId = $tag->id;
-            $amount = 0.0;
-            if ($groupedDebits->has($name)) {
-                $amount = (float) $groupedDebits->get($name)->sum('amount');
+        foreach ($totalsByTag as $name => $amount) {
+            if ((float) $amount == 0.0) {
+                continue;
             }
             $expenseChartMap[$name] = [
                 'label' => $name,
-                'amount' => $amount,
-                'color' => $color,
-                'tag_id' => $tagId,
+                'amount' => (float) $amount,
+                'color' => $tagColorMap[$name] ?? '#94a3b8',
+                'tag_id' => $tagIdMap[$name] ?? null,
             ];
         }
 
-        // Also handle "Uncategorized" if any transactions have empty/null/unmapped tags
-        foreach ($groupedDebits as $tagName => $transactions) {
-            $name = $tagName ?: 'Uncategorized';
-            if (!isset($expenseChartMap[$name])) {
-                $color = $tagColorMap[$name] ?? '#94a3b8';
-                $tagId = $tagIdMap[$name] ?? null;
-                $expenseChartMap[$name] = [
-                    'label' => $name,
-                    'amount' => (float) $transactions->sum('amount'),
-                    'color' => $color,
-                    'tag_id' => $tagId,
-                ];
-            }
-        }
-
         return collect($expenseChartMap)
-            ->filter(fn($item) => (float) $item['amount'] != 0.0)
             ->sortBy(fn($item) => [-$item['amount'], $item['label']])
             ->values()
             ->toArray();
@@ -345,22 +337,37 @@ class DashboardService
         $startOfMonth = now()->startOfMonth()->toDateString();
         $endOfMonth = now()->endOfMonth()->toDateString();
 
+        $monthlyDebits = Transaction::with('splits')
+            ->whereIn('user_id', function ($query) use ($user) {
+                $query->select('id')
+                    ->from('users')
+                    ->where('unid', $user->unid);
+            })
+            ->where('type', 'debit')
+            ->whereBetween('date', [$startOfMonth, $endOfMonth])
+            ->get(['id', 'amount', 'tag', 'tag_id']);
+
         foreach ($budgets as $b) {
-            $spent = Transaction::query()
-                ->whereIn('user_id', function ($query) use ($user) {
-                    $query->select('id')
-                        ->from('users')
-                        ->where('unid', $user->unid);
-                })
-                ->where('type', 'debit')
-                ->whereBetween('date', [$startOfMonth, $endOfMonth])
-                ->where(function ($query) use ($b) {
-                    $query->where('tag', $b->tag);
-                    if ($b->tag_id !== null) {
-                        $query->orWhere('tag_id', $b->tag_id);
+            $budgetTagLower = mb_strtolower((string) $b->tag);
+            $spent = 0.0;
+
+            foreach ($monthlyDebits as $tx) {
+                if ($tx->splits->isNotEmpty()) {
+                    foreach ($tx->splits as $split) {
+                        if (
+                            mb_strtolower((string) $split->tag) === $budgetTagLower
+                            || ($b->tag_id !== null && $split->tag_id !== null && (int) $split->tag_id === (int) $b->tag_id)
+                        ) {
+                            $spent += (float) $split->amount;
+                        }
                     }
-                })
-                ->sum('amount');
+                } elseif (
+                    mb_strtolower((string) $tx->tag) === $budgetTagLower
+                    || ($b->tag_id !== null && $tx->tag_id !== null && (int) $tx->tag_id === (int) $b->tag_id)
+                ) {
+                    $spent += (float) $tx->amount;
+                }
+            }
 
             $b->spent = (float) $spent;
             $b->color = $tagColorMap[$b->tag] ?? '#6366f1';

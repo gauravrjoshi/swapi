@@ -96,6 +96,20 @@ class Transaction extends Model implements HasMedia
         return $this->belongsTo(Tag::class, 'tag_id');
     }
 
+    public function splits()
+    {
+        return $this->hasMany(TransactionSplit::class)->orderBy('id');
+    }
+
+    public function isSplit(): bool
+    {
+        if ($this->relationLoaded('splits')) {
+            return $this->splits->isNotEmpty();
+        }
+
+        return $this->splits()->exists();
+    }
+
     public function getResolvedTagAttribute()
     {
         if ($this->tag_id === null) {
@@ -167,19 +181,38 @@ class Transaction extends Model implements HasMedia
     }
 
     /**
+     * Whether this row is the read-only received (credit) leg of a linked cross-user transfer.
+     * Linked transfers must only be edited or deleted from the sender's debit leg.
+     */
+    public function isReceivedTransferLeg(): bool
+    {
+        return $this->type === 'credit' && $this->isLinkedTransferLeg();
+    }
+
+    /**
      * Check if a user can manage (edit/delete) this transaction.
      * A user can only manage transactions involving accounts they own (including joint accounts).
+     * For linked cross-user transfers, only the sender's debit leg can be edited or deleted.
      */
     public function canBeManagedBy($user): bool
     {
         if (!$user) {
             return false;
         }
+
+        if ($this->isReceivedTransferLeg()) {
+            return false;
+        }
+
         $userId = is_object($user) ? (int) $user->id : (int) $user;
 
-        if ($this->type === 'transfer' || $this->isLinkedTransferLeg()) {
+        if ($this->type === 'transfer') {
             return ($this->fromAccount && $this->fromAccount->isOwnedBy($userId))
                 || ($this->toAccount && $this->toAccount->isOwnedBy($userId));
+        }
+
+        if ($this->isLinkedTransferLeg()) {
+            return $this->fromAccount && $this->fromAccount->isOwnedBy($userId);
         }
 
         return $this->mainAccount && $this->mainAccount->isOwnedBy($userId);

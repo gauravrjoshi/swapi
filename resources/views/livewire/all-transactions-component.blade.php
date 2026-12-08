@@ -1007,7 +1007,8 @@ new class extends Component {
                                     <input type="checkbox" wire:model.live="selectedTransactions" value="{{ $tx->id }}"
                                         class="rounded border-slate-200 text-indigo-600 focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 h-4 w-4 transition-all cursor-pointer">
                                 @else
-                                    <div class="h-4 w-4 bg-slate-100 rounded border border-slate-200 cursor-not-allowed" title="Read-only: You do not own this account"></div>
+                                    <div class="h-4 w-4 bg-slate-100 rounded border border-slate-200 cursor-not-allowed"
+                                        title="{{ $tx->isReceivedTransferLeg() ? 'Read-only: Credited transfer — edit or delete from the sender\'s debit entry' : 'Read-only: You do not own this account' }}"></div>
                                 @endif
                             </td>
                             <td class="px-6 py-5 whitespace-nowrap">
@@ -1064,7 +1065,40 @@ new class extends Component {
                                 </div>
                             </td>
                             <td class="px-6 py-5">
-                                @if($tx->tag)
+                                @if($tx->splits->isNotEmpty())
+                                    @php
+                                        $selectedTagsLower = array_map('mb_strtolower', $selectedTags);
+                                        $hasMatchingSplit = !empty($selectedTagsLower) && $tx->splits->contains(
+                                            fn ($s) => in_array(mb_strtolower((string) $s->tag), $selectedTagsLower, true)
+                                        );
+                                        $splitTooltip = $tx->splits->map(fn ($s) => ($s->tag ?: 'Uncategorized') . ': ₹' . number_format((float) $s->amount, 2))->implode(' · ');
+                                    @endphp
+                                    <div x-data="{ open: {{ $hasMatchingSplit ? 'true' : 'false' }} }" class="space-y-1.5">
+                                        <button type="button" @click="open = !open" title="{{ $splitTooltip }}"
+                                            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-tight bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200/70 transition-colors cursor-pointer">
+                                            <span>Split ({{ $tx->splits->count() }})</span>
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3 transition-transform" :class="open ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M19 9l-7 7-7-7" />
+                                            </svg>
+                                        </button>
+                                        <div x-show="open" x-transition class="space-y-1 pt-0.5" style="display: none;">
+                                            @foreach($tx->splits as $split)
+                                                @php
+                                                    $isHighlighted = !empty($selectedTagsLower) && in_array(mb_strtolower((string) $split->tag), $selectedTagsLower, true);
+                                                @endphp
+                                                <div class="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded-lg border {{ $isHighlighted ? 'bg-indigo-50 border-indigo-200 text-indigo-800 font-bold' : 'bg-slate-50 border-slate-200/60 text-slate-600 font-semibold' }}">
+                                                    <span class="truncate max-w-[140px]" title="{{ $split->note ? ($split->tag . ' — ' . $split->note) : $split->tag }}">
+                                                        {{ $split->tag ?: 'Uncategorized' }}
+                                                        @if($split->note)
+                                                            <span class="text-[10px] text-slate-400 font-normal">({{ $split->note }})</span>
+                                                        @endif
+                                                    </span>
+                                                    <span class="tabular-nums shrink-0 font-bold">₹{{ number_format((float) $split->amount, 2) }}</span>
+                                                </div>
+                                            @endforeach
+                                        </div>
+                                    </div>
+                                @elseif($tx->tag)
                                     <span
                                         class="inline-flex items-center px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-tight bg-indigo-50 text-indigo-600">
                                         {{ $tx->tag }}
@@ -1176,7 +1210,8 @@ new class extends Component {
                                             </svg>
                                         </button>
                                     @else
-                                        <div class="p-2 text-slate-300" title="Read-only: You do not own this account">
+                                        <div class="p-2 text-slate-300"
+                                            title="{{ $tx->isReceivedTransferLeg() ? 'Read-only: Credited transfer — edit or delete from the sender\'s debit entry' : 'Read-only: You do not own this account' }}">
                                             <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none"
                                                 viewBox="0 0 24 24" stroke="currentColor">
                                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"

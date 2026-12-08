@@ -155,7 +155,11 @@ class TagService
             ->whereIn('user_id', $workspaceUserIds)
             ->where(function ($q) use ($tag) {
                 $q->where('tag_id', $tag->id)
-                    ->orWhere('tag', $tag->name);
+                    ->orWhere('tag', $tag->name)
+                    ->orWhereHas('splits', function ($sq) use ($tag) {
+                        $sq->where('tag_id', $tag->id)
+                            ->orWhere('tag', $tag->name);
+                    });
             })
             ->count();
 
@@ -197,6 +201,18 @@ class TagService
 
                 Transaction::withoutGlobalScopes()
                     ->whereIn('user_id', $workspaceUserIds)
+                    ->where(function ($q) use ($tag, $oldName) {
+                        $q->where('tag_id', $tag->id)
+                            ->orWhere('tag', $oldName);
+                    })
+                    ->update([
+                        'tag' => $tag->name,
+                        'tag_id' => $tag->id,
+                    ]);
+
+                \App\Models\TransactionSplit::whereIn('transaction_id', function ($query) use ($workspaceUserIds) {
+                    $query->select('id')->from('transactions')->whereIn('user_id', $workspaceUserIds);
+                })
                     ->where(function ($q) use ($tag, $oldName) {
                         $q->where('tag_id', $tag->id)
                             ->orWhere('tag', $oldName);
@@ -255,6 +271,18 @@ class TagService
                             'tag_id' => $target->id,
                         ]);
 
+                    \App\Models\TransactionSplit::whereIn('transaction_id', function ($query) use ($workspaceUserIds) {
+                        $query->select('id')->from('transactions')->whereIn('user_id', $workspaceUserIds);
+                    })
+                        ->where(function ($q) use ($tag) {
+                            $q->where('tag_id', $tag->id)
+                                ->orWhere('tag', $tag->name);
+                        })
+                        ->update([
+                            'tag' => $target->name,
+                            'tag_id' => $target->id,
+                        ]);
+
                     $targetBudgetExists = Budget::withoutGlobalScopes()
                         ->whereIn('user_id', $workspaceUserIds)
                         ->where(function ($q) use ($target) {
@@ -283,6 +311,12 @@ class TagService
                 // Keep historical text label, clear stale tag_id reference
                 Transaction::withoutGlobalScopes()
                     ->whereIn('user_id', $workspaceUserIds)
+                    ->where('tag_id', $tag->id)
+                    ->update(['tag_id' => null]);
+
+                \App\Models\TransactionSplit::whereIn('transaction_id', function ($query) use ($workspaceUserIds) {
+                    $query->select('id')->from('transactions')->whereIn('user_id', $workspaceUserIds);
+                })
                     ->where('tag_id', $tag->id)
                     ->update(['tag_id' => null]);
 

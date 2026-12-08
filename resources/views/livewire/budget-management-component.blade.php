@@ -147,10 +147,10 @@ new class extends Component {
         $startOfMonth = now()->startOfMonth()->toDateString();
         $endOfMonth = now()->endOfMonth()->toDateString();
 
-        $monthlyDebits = Transaction::query()
+        $monthlyDebits = Transaction::with('splits')
             ->where('type', 'debit')
             ->whereBetween('date', [$startOfMonth, $endOfMonth])
-            ->get(['amount', 'tag', 'tag_id']);
+            ->get(['id', 'amount', 'tag', 'tag_id']);
 
         $statusCounts = [
             'all' => $allBudgets->count(),
@@ -161,18 +161,37 @@ new class extends Component {
 
         foreach ($allBudgets as $b) {
             $budgetTagLower = mb_strtolower((string) $b->tag);
-            $matching = $monthlyDebits->filter(function ($tx) use ($b, $budgetTagLower) {
-                if (mb_strtolower((string) $tx->tag) === $budgetTagLower) {
-                    return true;
-                }
-                if ($b->tag_id !== null && $tx->tag_id !== null && (int) $tx->tag_id === (int) $b->tag_id) {
-                    return true;
-                }
-                return false;
-            });
+            $spent = 0.0;
+            $txCount = 0;
 
-            $b->spent = (float) $matching->sum('amount');
-            $b->tx_count = $matching->count();
+            foreach ($monthlyDebits as $tx) {
+                if ($tx->splits->isNotEmpty()) {
+                    $splitMatchTotal = 0.0;
+                    $matched = false;
+                    foreach ($tx->splits as $split) {
+                        if (
+                            mb_strtolower((string) $split->tag) === $budgetTagLower
+                            || ($b->tag_id !== null && $split->tag_id !== null && (int) $split->tag_id === (int) $b->tag_id)
+                        ) {
+                            $splitMatchTotal += (float) $split->amount;
+                            $matched = true;
+                        }
+                    }
+                    if ($matched) {
+                        $spent += $splitMatchTotal;
+                        $txCount++;
+                    }
+                } elseif (
+                    mb_strtolower((string) $tx->tag) === $budgetTagLower
+                    || ($b->tag_id !== null && $tx->tag_id !== null && (int) $tx->tag_id === (int) $b->tag_id)
+                ) {
+                    $spent += (float) $tx->amount;
+                    $txCount++;
+                }
+            }
+
+            $b->spent = (float) $spent;
+            $b->tx_count = $txCount;
             $b->percent = $b->amount > 0 ? ($b->spent / (float) $b->amount) * 100 : 0.0;
             $b->remaining = (float) $b->amount - $b->spent;
             $b->status = $b->percent >= 100 ? 'exceeded' : ($b->percent >= 80 ? 'warning' : 'on_track');

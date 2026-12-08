@@ -27,6 +27,9 @@ class TransactionService
     public function createTransaction(array $data): Transaction
     {
         return DB::transaction(function () use ($data) {
+            $splits = is_array($data['splits'] ?? null) ? $data['splits'] : [];
+            unset($data['splits']);
+
             // Fill defaults if missing
             $data['user_id'] = $data['user_id'] ?? Auth::id();
             $data['date'] = $data['date'] ?? now()->toDateString();
@@ -151,6 +154,11 @@ class TransactionService
                 }
             }
 
+            if (!empty($splits) && ($data['type'] ?? '') !== 'transfer') {
+                $data['tag'] = null;
+                $data['tag_id'] = null;
+            }
+
             $transaction = new Transaction($data);
             $transaction->save();
 
@@ -171,6 +179,11 @@ class TransactionService
             }
 
             $transaction->save();
+
+            if (!empty($splits) && $type !== 'transfer') {
+                $this->syncSplits($transaction, $splits, (int) $transaction->user_id);
+                $transaction->load('splits');
+            }
 
             // Send Push Notification
             $this->sendTransactionNotification($transaction);
@@ -263,6 +276,10 @@ class TransactionService
     public function updateTransaction(Transaction $transaction, array $data): Transaction
     {
         return DB::transaction(function () use ($transaction, $data) {
+            $hasSplits = array_key_exists('splits', $data);
+            $splits = ($hasSplits && is_array($data['splits'])) ? $data['splits'] : [];
+            unset($data['splits']);
+
             $wasLinkedTransfer = $transaction->isLinkedTransferLeg();
             $originalType = $transaction->type;
             $originalFromAccountId = $transaction->from_account_id;
@@ -447,6 +464,12 @@ class TransactionService
             }
 
             // Normal standard update flow (for self-transfer, credit, debit)
+            $effectiveType = $data['type'] ?? $transaction->type;
+            if ($hasSplits && !empty($splits) && $effectiveType !== 'transfer') {
+                $data['tag'] = null;
+                $data['tag_id'] = null;
+            }
+
             if (isset($data['account_id'])) {
                 $data['account'] = Account::withTrashed()->find($data['account_id'])?->name ?? 'Unknown';
             } elseif (isset($data['from_account_id'])) {
@@ -481,10 +504,64 @@ class TransactionService
 
             $transaction->save();
 
+            if ($type === 'transfer') {
+                $transaction->splits()->delete();
+            } elseif ($hasSplits) {
+                $this->syncSplits($transaction, $splits, (int) $transaction->user_id);
+            }
+            $transaction->load('splits');
+
             $this->sendTransactionNotification($transaction, 'update');
 
             return $transaction;
         });
+    }
+
+    /**
+     * Synchronize category split lines for a debit or credit transaction.
+     */
+    protected function syncSplits(Transaction $transaction, array $splits, int $userId): void
+    {
+        $transaction->splits()->delete();
+
+        if (empty($splits)) {
+            return;
+        }
+
+        $tagService = app(TagService::class);
+
+        foreach ($splits as $split) {
+            $splitAmount = round((float) ($split['amount'] ?? 0), 2);
+            if ($splitAmount <= 0) {
+                continue;
+            }
+
+            $tagName = isset($split['tag']) && trim((string) $split['tag']) !== ''
+                ? trim((string) $split['tag'])
+                : null;
+            $tagId = isset($split['tag_id']) && $split['tag_id'] !== '' ? (int) $split['tag_id'] : null;
+
+            if ($tagId !== null) {
+                $resolved = $tagService->resolveTag($userId, $tagId);
+                if ($resolved) {
+                    $tagName = $resolved->name;
+                    $tagId = $resolved->id;
+                }
+            } elseif ($tagName !== null) {
+                $resolved = $tagService->resolveTag($userId, null, $tagName);
+                if ($resolved) {
+                    $tagName = $resolved->name;
+                    $tagId = $resolved->id;
+                }
+            }
+
+            $transaction->splits()->create([
+                'tag' => $tagName,
+                'tag_id' => $tagId,
+                'amount' => $splitAmount,
+                'note' => isset($split['note']) && trim((string) $split['note']) !== '' ? trim((string) $split['note']) : null,
+            ]);
+        }
     }
 
     /**
@@ -520,7 +597,11 @@ class TransactionService
                 $search = $filters['search'];
                 $q->where('description', 'like', '%' . $search . '%')
                     ->orWhere('transaction_details', 'like', '%' . $search . '%')
-                    ->orWhere('tag', 'like', '%' . $search . '%');
+                    ->orWhere('tag', 'like', '%' . $search . '%')
+                    ->orWhereHas('splits', function ($sq) use ($search) {
+                        $sq->where('tag', 'like', '%' . $search . '%')
+                            ->orWhere('note', 'like', '%' . $search . '%');
+                    });
             });
         }
         // Admins or roles granted 'view_all_transactions' can view all workspace (unid-scoped) transactions;
@@ -603,10 +684,13 @@ class TransactionService
 
                 $query->where(function ($q) use ($numericTagIds, $tagNames) {
                     if (!empty($numericTagIds)) {
-                        $q->orWhereIn('tag_id', array_map('intval', $numericTagIds));
+                        $ids = array_map('intval', $numericTagIds);
+                        $q->orWhereIn('tag_id', $ids)
+                            ->orWhereHas('splits', fn ($sq) => $sq->whereIn('tag_id', $ids));
                     }
                     if (!empty($tagNames)) {
-                        $q->orWhereIn('tag', $tagNames);
+                        $q->orWhereIn('tag', $tagNames)
+                            ->orWhereHas('splits', fn ($sq) => $sq->whereIn('tag', $tagNames));
                     }
                 });
             }
@@ -617,7 +701,7 @@ class TransactionService
 
     public function getTransactions(int $userId, array $filters = [], int $perPage = 10)
     {
-        $query = Transaction::with(['mainAccount', 'fromAccount.user', 'fromAccount.holders', 'toAccount.user', 'toAccount.holders', 'user', 'media'])
+        $query = Transaction::with(['mainAccount', 'fromAccount.user', 'fromAccount.holders', 'toAccount.user', 'toAccount.holders', 'user', 'media', 'splits'])
             ->orderBy('date', 'desc')
             ->orderBy('time', 'desc')
             ->orderBy('id', 'desc');
