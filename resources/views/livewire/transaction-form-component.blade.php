@@ -21,10 +21,26 @@ new class extends Component {
     public $tagSearch = '';
     public $transactionId = null;
     public $isModal = false;
+    public ?string $presetDate = null;
+    public ?int $presetAccountId = null;
 
     public function mount($transaction = null, $isModal = false)
     {
         $this->isModal = filter_var($isModal, FILTER_VALIDATE_BOOLEAN);
+
+        if (!$transaction) {
+            $queryDate = request()->query('date');
+            if ($queryDate && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $queryDate)) {
+                $this->presetDate = (string) $queryDate;
+            }
+            $queryAccount = request()->query('account');
+            if ($queryAccount && is_numeric($queryAccount)) {
+                $accId = (int) $queryAccount;
+                if (Account::accessibleBy(Auth::id())->where('id', $accId)->exists()) {
+                    $this->presetAccountId = $accId;
+                }
+            }
+        }
 
         if ($transaction) {
             // Check if user can manage this transaction
@@ -114,9 +130,24 @@ new class extends Component {
     }
 
     #[On('new-transaction')]
-    public function resetForm()
+    public function resetForm($date = null, $accountId = null)
     {
+        if (is_array($date)) {
+            $accountId = $date['accountId'] ?? $date['account_id'] ?? $accountId;
+            $date = $date['date'] ?? null;
+        }
+
         $this->transactionId = null;
+        $this->presetDate = ($date && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $date)) ? (string) $date : null;
+        $this->presetAccountId = null;
+
+        if ($accountId && is_numeric($accountId)) {
+            $accId = (int) $accountId;
+            if (Account::accessibleBy(Auth::id())->where('id', $accId)->exists()) {
+                $this->presetAccountId = $accId;
+            }
+        }
+
         $this->entries = [];
         $this->receipts = [];
         $this->existingReceiptUrl = null;
@@ -146,15 +177,19 @@ new class extends Component {
         }
 
         $now = now();
+        $defaultAccountId = $this->presetAccountId
+            ?? Account::accessibleBy(Auth::id())->first()?->id
+            ?? '';
+
         $this->entries[] = [
             'type' => '',
             'amount' => '',
-            'account_id' => Account::accessibleBy(Auth::id())->first()?->id ?? '',
-            'from_account_id' => '',
+            'account_id' => $defaultAccountId,
+            'from_account_id' => $this->presetAccountId ?? '',
             'to_account_id' => '',
             'description' => '',
             'tag' => '',
-            'date' => $now->format('Y-m-d'),
+            'date' => $this->presetDate ?: $now->format('Y-m-d'),
             'time' => $now->format('H:i'),
         ];
     }
@@ -373,12 +408,25 @@ new class extends Component {
                 </div>
             @endif
 
+            @php
+                $formAccountOptions = $accounts->map(fn ($a) => [
+                    'id' => (string) $a->id,
+                    'name' => (string) $a->name,
+                    'bank' => (string) ($a->bank_name ?? ($a->meta['provider'] ?? '')),
+                    'holders' => (string) $a->holder_names,
+                    'is_joint' => (bool) $a->is_joint,
+                    'type' => (string) ($a->account_type ?? 'general'),
+                    'balance' => number_format((float) $a->balance, 2),
+                ])->values();
+            @endphp
+
             <div class="space-y-6">
                 @foreach($entries as $index => $entry)
                     <div wire:key="tx-entry-{{ $index }}"
                         x-data="{
                             currentType: @entangle('entries.' . $index . '.type').live,
                             isEditing: {{ $transactionId ? 'true' : 'false' }},
+                            hasPresetDate: {{ $presetDate ? 'true' : 'false' }},
                             selectType(t) {
                                 this.currentType = t;
                                 this.$nextTick(() => {
@@ -387,19 +435,29 @@ new class extends Component {
                                     }
                                 });
                             },
-                            initLocalDateTime() {
+                            initLocalDateTime(eventDetail = null) {
                                 if (this.isEditing) return;
+                                const presetDate = eventDetail?.date || null;
+                                if (presetDate) {
+                                    this.hasPresetDate = true;
+                                } else if (eventDetail !== null) {
+                                    this.hasPresetDate = false;
+                                }
                                 const now = new Date();
                                 const pad = (n) => String(n).padStart(2, '0');
                                 const localDate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
                                 const localTime = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-                                $wire.set('entries.{{ $index }}.date', localDate, false);
+                                if (presetDate) {
+                                    $wire.set('entries.{{ $index }}.date', presetDate, false);
+                                } else if (!this.hasPresetDate) {
+                                    $wire.set('entries.{{ $index }}.date', localDate, false);
+                                }
                                 $wire.set('entries.{{ $index }}.time', localTime, false);
                             }
                         }"
                         x-init="initLocalDateTime()"
-                        @new-transaction.window="isEditing = false; initLocalDateTime()"
-                        @edit-transaction.window="isEditing = true"
+                        @new-transaction.window="isEditing = false; initLocalDateTime($event.detail || {})"
+                        @edit-transaction.window="isEditing = true; hasPresetDate = false"
                         class="p-6 md:p-8 bg-slate-50/60 rounded-3xl border transition-all shadow-sm hover:shadow-md space-y-6"
                         :class="{
                             'border-orange-200/90': currentType === 'debit',
@@ -651,98 +709,254 @@ new class extends Component {
                                 class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span> @enderror
                             </div>
 
-                            <template x-if="currentType === 'transfer'">
-                                <!-- From Account -->
-                                <div class="md:col-span-4 space-y-2">
-                                    <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
-                                        Source Account <span class="text-rose-500">*</span>
-                                    </label>
-                                    <div class="relative">
-                                        <select wire:model="entries.{{ $index }}.from_account_id"
-                                            class="w-full h-[52px] pl-4 pr-10 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all font-bold text-slate-900 text-sm shadow-xs appearance-none outline-none">
-                                            <option value="">Choose source</option>
-                                            @foreach($accounts as $account)
-                                                <option value="{{ $account->id }}">{{ $account->name }}{{ $account->is_joint ? ' [Joint]' : '' }}
-                                                    (₹{{ number_format($account->balance, 2) }})</option>
-                                            @endforeach
-                                        </select>
-                                        <div
-                                            class="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-slate-400">
-                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20"
-                                                fill="currentColor">
-                                                <path fill-rule="evenodd"
-                                                    d="M10 3a1 1 0 01.707.293l3 3a1 1 0 01-1.414 1.414L10 5.414 7.707 7.707a1 1 0 01-1.414-1.414l3-3A1 1 0 0110 3zm-3.707 9.293a1 1 0 011.414 0L10 14.586l2.293-2.293a1 1 0 011.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z"
-                                                    clip-rule="evenodd" />
-                                            </svg>
-                                        </div>
-                                    </div>
-                                    @error("entries.$index.from_account_id") <span
-                                        class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span>
-                                    @enderror
-                                </div>
-                            </template>
+                            <!-- Transfer: Source Account (Searchable) -->
+                            <div x-show="currentType === 'transfer'" class="md:col-span-4 space-y-2" style="display: none;">
+                                <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
+                                    Source Account <span class="text-rose-500">*</span>
+                                </label>
+                                <div class="relative"
+                                    x-data="{
+                                        open: false,
+                                        query: '',
+                                        selected: @entangle('entries.' . $index . '.from_account_id'),
+                                        items: {{ \Illuminate\Support\Js::from($formAccountOptions) }},
+                                        get selectedItem() {
+                                            return this.items.find(i => String(i.id) === String(this.selected)) || null;
+                                        },
+                                        get filtered() {
+                                            const q = this.query.trim().toLowerCase();
+                                            if (!q) return this.items;
+                                            return this.items.filter(i =>
+                                                i.name.toLowerCase().includes(q) ||
+                                                i.bank.toLowerCase().includes(q) ||
+                                                i.holders.toLowerCase().includes(q) ||
+                                                i.type.toLowerCase().includes(q) ||
+                                                (i.is_joint && 'joint'.includes(q))
+                                            );
+                                        },
+                                        choose(id) {
+                                            this.selected = id;
+                                            this.open = false;
+                                            this.query = '';
+                                        }
+                                    }"
+                                    @click.away="open = false"
+                                    @keydown.escape.window="open = false">
+                                    <button type="button"
+                                        @click="open = !open; if (open) $nextTick(() => $refs.srcSearch?.focus())"
+                                        class="w-full h-[52px] px-4 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all cursor-pointer flex justify-between items-center text-sm shadow-xs">
+                                        <span class="truncate font-bold" :class="selectedItem ? 'text-slate-900' : 'text-slate-400 font-semibold'"
+                                            x-text="selectedItem ? (selectedItem.name + (selectedItem.is_joint ? ' [Joint]' : '') + ' (₹' + selectedItem.balance + ')') : 'Choose source account'"></span>
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 shrink-0 ml-2 transition-transform" :class="open ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                                        </svg>
+                                    </button>
 
-                            <template x-if="currentType === 'transfer'">
-                                <!-- To Account -->
-                                <div class="md:col-span-4 space-y-2">
-                                    <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
-                                        Destination Account <span class="text-rose-500">*</span>
-                                    </label>
-                                    <div class="relative">
-                                        <select wire:model="entries.{{ $index }}.to_account_id"
-                                            class="w-full h-[52px] pl-4 pr-10 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all font-bold text-slate-900 text-sm shadow-xs appearance-none outline-none">
-                                            <option value="">Choose destination</option>
-                                            @foreach($accounts as $account)
-                                                <option value="{{ $account->id }}">{{ $account->name }}{{ $account->is_joint ? ' [Joint]' : '' }}
-                                                    (₹{{ number_format($account->balance, 2) }})</option>
-                                            @endforeach
-                                        </select>
-                                        <div
-                                            class="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-slate-400">
-                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20"
-                                                fill="currentColor">
-                                                <path fill-rule="evenodd"
-                                                    d="M10 3a1 1 0 01.707.293l3 3a1 1 0 01-1.414 1.414L10 5.414 7.707 7.707a1 1 0 01-1.414-1.414l3-3A1 1 0 0110 3zm-3.707 9.293a1 1 0 011.414 0L10 14.586l2.293-2.293a1 1 0 011.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z"
-                                                    clip-rule="evenodd" />
-                                            </svg>
+                                    <div x-show="open" x-transition
+                                        class="absolute z-50 mt-2 w-full left-0 bg-white rounded-2xl shadow-2xl border border-slate-100 overflow-hidden"
+                                        style="display: none;">
+                                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/70">
+                                            <input type="text" x-ref="srcSearch" x-model="query" @click.stop="" @keydown.enter.prevent=""
+                                                placeholder="Search source account..."
+                                                class="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 placeholder:text-slate-400 focus:ring-2 focus:ring-indigo-500 outline-none">
+                                        </div>
+                                        <div class="max-h-60 overflow-y-auto p-1.5 space-y-1 custom-scrollbar">
+                                            <template x-for="item in filtered" :key="'src-' + item.id">
+                                                <button type="button" @click="choose(item.id)"
+                                                    class="w-full text-left px-3 py-2.5 rounded-xl transition-all cursor-pointer flex items-center justify-between gap-2"
+                                                    :class="String(selected) === String(item.id) ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-700 hover:bg-slate-50'">
+                                                    <div class="min-w-0">
+                                                        <div class="flex items-center gap-1.5">
+                                                            <span class="text-xs font-bold truncate" x-text="item.name"></span>
+                                                            <span x-show="item.is_joint"
+                                                                class="px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0"
+                                                                :class="String(selected) === String(item.id) ? 'bg-white/20 text-white' : 'bg-indigo-50 text-indigo-600'">Joint</span>
+                                                        </div>
+                                                        <div class="text-[10px] truncate mt-0.5"
+                                                            :class="String(selected) === String(item.id) ? 'text-indigo-100' : 'text-slate-400'"
+                                                            x-text="(item.bank ? item.bank + ' · ' : '') + item.holders"></div>
+                                                    </div>
+                                                    <span class="text-xs font-black tabular-nums shrink-0"
+                                                        :class="String(selected) === String(item.id) ? 'text-white' : 'text-slate-600'"
+                                                        x-text="'₹' + item.balance"></span>
+                                                </button>
+                                            </template>
+                                            <div x-show="filtered.length === 0" class="px-3 py-6 text-center text-xs font-bold text-slate-400">
+                                                No matching accounts
+                                            </div>
                                         </div>
                                     </div>
-                                    @error("entries.$index.to_account_id") <span
-                                        class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span>
-                                    @enderror
                                 </div>
-                            </template>
+                                @error("entries.$index.from_account_id") <span
+                                    class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span>
+                                @enderror
+                            </div>
 
-                            <template x-if="currentType !== 'transfer'">
-                                <!-- Single Account -->
-                                <div class="md:col-span-6 space-y-2">
-                                    <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
-                                        Account <span class="text-rose-500">*</span>
-                                    </label>
-                                    <div class="relative">
-                                        <select wire:model="entries.{{ $index }}.account_id"
-                                            class="w-full h-[52px] pl-4 pr-10 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all font-bold text-slate-900 text-sm shadow-xs appearance-none outline-none">
-                                            <option value="">Select an account</option>
-                                            @foreach($accounts as $account)
-                                                <option value="{{ $account->id }}">{{ $account->name }}{{ $account->is_joint ? ' [Joint]' : '' }}
-                                                    (₹{{ number_format($account->balance, 2) }})</option>
-                                            @endforeach
-                                        </select>
-                                        <div
-                                            class="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-slate-400">
-                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20"
-                                                fill="currentColor">
-                                                <path fill-rule="evenodd"
-                                                    d="M10 3a1 1 0 01.707.293l3 3a1 1 0 01-1.414 1.414L10 5.414 7.707 7.707a1 1 0 01-1.414-1.414l3-3A1 1 0 0110 3zm-3.707 9.293a1 1 0 011.414 0L10 14.586l2.293-2.293a1 1 0 011.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z"
-                                                    clip-rule="evenodd" />
-                                            </svg>
+                            <!-- Transfer: Destination Account (Searchable) -->
+                            <div x-show="currentType === 'transfer'" class="md:col-span-4 space-y-2" style="display: none;">
+                                <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
+                                    Destination Account <span class="text-rose-500">*</span>
+                                </label>
+                                <div class="relative"
+                                    x-data="{
+                                        open: false,
+                                        query: '',
+                                        selected: @entangle('entries.' . $index . '.to_account_id'),
+                                        items: {{ \Illuminate\Support\Js::from($formAccountOptions) }},
+                                        get selectedItem() {
+                                            return this.items.find(i => String(i.id) === String(this.selected)) || null;
+                                        },
+                                        get filtered() {
+                                            const q = this.query.trim().toLowerCase();
+                                            if (!q) return this.items;
+                                            return this.items.filter(i =>
+                                                i.name.toLowerCase().includes(q) ||
+                                                i.bank.toLowerCase().includes(q) ||
+                                                i.holders.toLowerCase().includes(q) ||
+                                                i.type.toLowerCase().includes(q) ||
+                                                (i.is_joint && 'joint'.includes(q))
+                                            );
+                                        },
+                                        choose(id) {
+                                            this.selected = id;
+                                            this.open = false;
+                                            this.query = '';
+                                        }
+                                    }"
+                                    @click.away="open = false"
+                                    @keydown.escape.window="open = false">
+                                    <button type="button"
+                                        @click="open = !open; if (open) $nextTick(() => $refs.dstSearch?.focus())"
+                                        class="w-full h-[52px] px-4 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all cursor-pointer flex justify-between items-center text-sm shadow-xs">
+                                        <span class="truncate font-bold" :class="selectedItem ? 'text-slate-900' : 'text-slate-400 font-semibold'"
+                                            x-text="selectedItem ? (selectedItem.name + (selectedItem.is_joint ? ' [Joint]' : '') + ' (₹' + selectedItem.balance + ')') : 'Choose destination account'"></span>
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 shrink-0 ml-2 transition-transform" :class="open ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                                        </svg>
+                                    </button>
+
+                                    <div x-show="open" x-transition
+                                        class="absolute z-50 mt-2 w-full left-0 bg-white rounded-2xl shadow-2xl border border-slate-100 overflow-hidden"
+                                        style="display: none;">
+                                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/70">
+                                            <input type="text" x-ref="dstSearch" x-model="query" @click.stop="" @keydown.enter.prevent=""
+                                                placeholder="Search destination account..."
+                                                class="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 placeholder:text-slate-400 focus:ring-2 focus:ring-indigo-500 outline-none">
+                                        </div>
+                                        <div class="max-h-60 overflow-y-auto p-1.5 space-y-1 custom-scrollbar">
+                                            <template x-for="item in filtered" :key="'dst-' + item.id">
+                                                <button type="button" @click="choose(item.id)"
+                                                    class="w-full text-left px-3 py-2.5 rounded-xl transition-all cursor-pointer flex items-center justify-between gap-2"
+                                                    :class="String(selected) === String(item.id) ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-700 hover:bg-slate-50'">
+                                                    <div class="min-w-0">
+                                                        <div class="flex items-center gap-1.5">
+                                                            <span class="text-xs font-bold truncate" x-text="item.name"></span>
+                                                            <span x-show="item.is_joint"
+                                                                class="px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0"
+                                                                :class="String(selected) === String(item.id) ? 'bg-white/20 text-white' : 'bg-indigo-50 text-indigo-600'">Joint</span>
+                                                        </div>
+                                                        <div class="text-[10px] truncate mt-0.5"
+                                                            :class="String(selected) === String(item.id) ? 'text-indigo-100' : 'text-slate-400'"
+                                                            x-text="(item.bank ? item.bank + ' · ' : '') + item.holders"></div>
+                                                    </div>
+                                                    <span class="text-xs font-black tabular-nums shrink-0"
+                                                        :class="String(selected) === String(item.id) ? 'text-white' : 'text-slate-600'"
+                                                        x-text="'₹' + item.balance"></span>
+                                                </button>
+                                            </template>
+                                            <div x-show="filtered.length === 0" class="px-3 py-6 text-center text-xs font-bold text-slate-400">
+                                                No matching accounts
+                                            </div>
                                         </div>
                                     </div>
-                                    @error("entries.$index.account_id") <span
-                                        class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span>
-                                    @enderror
                                 </div>
-                            </template>
+                                @error("entries.$index.to_account_id") <span
+                                    class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span>
+                                @enderror
+                            </div>
+
+                            <!-- Expense / Income: Single Account (Searchable) -->
+                            <div x-show="currentType !== 'transfer'" class="md:col-span-6 space-y-2">
+                                <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
+                                    Account <span class="text-rose-500">*</span>
+                                </label>
+                                <div class="relative"
+                                    x-data="{
+                                        open: false,
+                                        query: '',
+                                        selected: @entangle('entries.' . $index . '.account_id'),
+                                        items: {{ \Illuminate\Support\Js::from($formAccountOptions) }},
+                                        get selectedItem() {
+                                            return this.items.find(i => String(i.id) === String(this.selected)) || null;
+                                        },
+                                        get filtered() {
+                                            const q = this.query.trim().toLowerCase();
+                                            if (!q) return this.items;
+                                            return this.items.filter(i =>
+                                                i.name.toLowerCase().includes(q) ||
+                                                i.bank.toLowerCase().includes(q) ||
+                                                i.holders.toLowerCase().includes(q) ||
+                                                i.type.toLowerCase().includes(q) ||
+                                                (i.is_joint && 'joint'.includes(q))
+                                            );
+                                        },
+                                        choose(id) {
+                                            this.selected = id;
+                                            this.open = false;
+                                            this.query = '';
+                                        }
+                                    }"
+                                    @click.away="open = false"
+                                    @keydown.escape.window="open = false">
+                                    <button type="button"
+                                        @click="open = !open; if (open) $nextTick(() => $refs.accSearch?.focus())"
+                                        class="w-full h-[52px] px-4 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all cursor-pointer flex justify-between items-center text-sm shadow-xs">
+                                        <span class="truncate font-bold" :class="selectedItem ? 'text-slate-900' : 'text-slate-400 font-semibold'"
+                                            x-text="selectedItem ? (selectedItem.name + (selectedItem.is_joint ? ' [Joint]' : '') + ' (₹' + selectedItem.balance + ')') : 'Select an account'"></span>
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 shrink-0 ml-2 transition-transform" :class="open ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                                        </svg>
+                                    </button>
+
+                                    <div x-show="open" x-transition
+                                        class="absolute z-50 mt-2 w-full left-0 bg-white rounded-2xl shadow-2xl border border-slate-100 overflow-hidden"
+                                        style="display: none;">
+                                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/70">
+                                            <input type="text" x-ref="accSearch" x-model="query" @click.stop="" @keydown.enter.prevent=""
+                                                placeholder="Search account by name, bank, holder..."
+                                                class="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 placeholder:text-slate-400 focus:ring-2 focus:ring-indigo-500 outline-none">
+                                        </div>
+                                        <div class="max-h-60 overflow-y-auto p-1.5 space-y-1 custom-scrollbar">
+                                            <template x-for="item in filtered" :key="'acc-' + item.id">
+                                                <button type="button" @click="choose(item.id)"
+                                                    class="w-full text-left px-3 py-2.5 rounded-xl transition-all cursor-pointer flex items-center justify-between gap-2"
+                                                    :class="String(selected) === String(item.id) ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-700 hover:bg-slate-50'">
+                                                    <div class="min-w-0">
+                                                        <div class="flex items-center gap-1.5">
+                                                            <span class="text-xs font-bold truncate" x-text="item.name"></span>
+                                                            <span x-show="item.is_joint"
+                                                                class="px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0"
+                                                                :class="String(selected) === String(item.id) ? 'bg-white/20 text-white' : 'bg-indigo-50 text-indigo-600'">Joint</span>
+                                                        </div>
+                                                        <div class="text-[10px] truncate mt-0.5"
+                                                            :class="String(selected) === String(item.id) ? 'text-indigo-100' : 'text-slate-400'"
+                                                            x-text="(item.bank ? item.bank + ' · ' : '') + item.holders"></div>
+                                                    </div>
+                                                    <span class="text-xs font-black tabular-nums shrink-0"
+                                                        :class="String(selected) === String(item.id) ? 'text-white' : 'text-slate-600'"
+                                                        x-text="'₹' + item.balance"></span>
+                                                </button>
+                                            </template>
+                                            <div x-show="filtered.length === 0" class="px-3 py-6 text-center text-xs font-bold text-slate-400">
+                                                No matching accounts
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                @error("entries.$index.account_id") <span
+                                    class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span>
+                                @enderror
+                            </div>
                         </div>
 
                         <!-- Row 3: Description & Receipt Attachment -->

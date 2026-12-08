@@ -245,5 +245,36 @@ class CrossUserTransferUpdateTest extends TestCase
             ->set('entries.0.description', 'Self Transfer')
             ->call('save')
             ->assertRedirect('/transactions');
+
+        // Filtering by a specific date via 1-click setSingleDate & day stepper shows "Log for <date>" button
+        Volt::test('all-transactions-component')
+            ->call('setSingleDate', '2026-12-30')
+            ->assertSet('fromDate', '2026-12-30')
+            ->assertSet('toDate', '2026-12-30')
+            ->set('accountFilter', (string) $idfc->id)
+            ->assertSee('Log for 30 Dec, 2026')
+            ->assertSee('Log Transaction for 30 Dec, 2026')
+            ->call('stepDate', -1)
+            ->assertSet('fromDate', '2026-12-29')
+            ->assertSet('toDate', '2026-12-29')
+            ->assertSee('Log for 29 Dec, 2026')
+            ->call('applyDatePreset', 'today')
+            ->assertSet('fromDate', now()->toDateString())
+            ->assertSet('toDate', now()->toDateString())
+            ->call('clearDates')
+            ->assertSet('fromDate', '')
+            ->assertSet('toDate', '');
+
+        Volt::test('transaction-form-component', ['isModal' => true])
+            ->assertSee('Search account by name, bank, holder...')
+            ->assertSee('Search source account...')
+            ->assertSee('Search destination account...')
+            ->call('resetForm', '2026-12-30', $idfc->id)
+            ->assertSet('entries.0.date', '2026-12-30')
+            ->assertSet('entries.0.account_id', $idfc->id)
+            ->set('entries.0.type', 'debit')
+            ->call('addEntry')
+            ->assertSet('entries.1.date', '2026-12-30')
+            ->assertSet('entries.1.account_id', $idfc->id);
     }
 }

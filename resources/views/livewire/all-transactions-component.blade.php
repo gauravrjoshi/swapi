@@ -89,6 +89,79 @@ new class extends Component {
         $this->resetSelection();
     }
 
+    public function applyDatePreset(string $preset): void
+    {
+        $today = Carbon::today();
+
+        match ($preset) {
+            'today' => [
+                $this->fromDate = $today->toDateString(),
+                $this->toDate = $today->toDateString(),
+            ],
+            'yesterday' => [
+                $this->fromDate = $today->copy()->subDay()->toDateString(),
+                $this->toDate = $today->copy()->subDay()->toDateString(),
+            ],
+            'last_7' => [
+                $this->fromDate = $today->copy()->subDays(6)->toDateString(),
+                $this->toDate = $today->toDateString(),
+            ],
+            'this_month' => [
+                $this->fromDate = $today->copy()->startOfMonth()->toDateString(),
+                $this->toDate = $today->copy()->endOfMonth()->toDateString(),
+            ],
+            'last_month' => [
+                $this->fromDate = $today->copy()->subMonthNoOverflow()->startOfMonth()->toDateString(),
+                $this->toDate = $today->copy()->subMonthNoOverflow()->endOfMonth()->toDateString(),
+            ],
+            'this_year' => [
+                $this->fromDate = $today->copy()->startOfYear()->toDateString(),
+                $this->toDate = $today->copy()->endOfYear()->toDateString(),
+            ],
+            default => [
+                $this->fromDate = '',
+                $this->toDate = '',
+            ],
+        };
+
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    public function setSingleDate(?string $date): void
+    {
+        $clean = trim((string) $date);
+        if ($clean === '') {
+            $this->fromDate = '';
+            $this->toDate = '';
+        } else {
+            $this->fromDate = $clean;
+            $this->toDate = $clean;
+        }
+
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    public function stepDate(int $days): void
+    {
+        $base = $this->fromDate ?: ($this->toDate ?: Carbon::today()->toDateString());
+        $next = Carbon::parse($base)->addDays($days)->toDateString();
+
+        $this->fromDate = $next;
+        $this->toDate = $next;
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    public function clearDates(): void
+    {
+        $this->fromDate = '';
+        $this->toDate = '';
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
     public function resetFilters()
     {
         $this->reset(['fromDate', 'toDate', 'typeFilter', 'userFilter', 'accountFilter', 'search', 'tagFilter']);
@@ -319,9 +392,20 @@ new class extends Component {
             <h1 class="text-3xl font-bold text-slate-900 tracking-tight">All Transactions</h1>
             <p class="text-slate-500 mt-1">View and manage every financial record in the system</p>
         </div>
-        <div class="flex gap-4">
+        @php
+            $targetLogDate = $fromDate ?: $toDate;
+            $targetLogDateLabel = null;
+            if ($targetLogDate) {
+                try {
+                    $targetLogDateLabel = \Carbon\Carbon::parse($targetLogDate)->format('d M, Y');
+                } catch (\Throwable $e) {
+                    $targetLogDate = null;
+                }
+            }
+        @endphp
+        <div class="flex flex-wrap gap-3">
             <a href="{{ route('transactions.download', ['search' => $search, 'type' => $typeFilter, 'user' => $canViewAllTransactions ? $userFilter : null, 'account' => $accountFilter, 'from' => $fromDate, 'to' => $toDate]) }}"
-                class="bg-white border border-slate-200 text-slate-600 px-6 py-3 rounded-2xl font-bold hover:bg-slate-50 transition-all flex items-center gap-2 shadow-sm">
+                class="bg-white border border-slate-200 text-slate-600 px-5 py-3 rounded-2xl font-bold hover:bg-slate-50 transition-all flex items-center gap-2 shadow-sm">
                 <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24"
                     stroke="currentColor">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -329,8 +413,19 @@ new class extends Component {
                 </svg>
                 Download PDF
             </a>
-            <button @click="showNewEntryModal = true; $dispatch('new-transaction')"
-                class="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-3 rounded-2xl font-bold transition-all shadow-lg shadow-indigo-100 flex items-center gap-2">
+            @if($targetLogDate && $targetLogDateLabel)
+                <button type="button"
+                    @click="showNewEntryModal = true; $dispatch('new-transaction', { date: '{{ $targetLogDate }}', accountId: '{{ $accountFilter }}' })"
+                    class="bg-[#ed760e] hover:bg-[#d8690d] text-white px-5 py-3 rounded-2xl font-bold transition-all shadow-lg shadow-orange-100 flex items-center gap-2 cursor-pointer">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"
+                            d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                    </svg>
+                    Log for {{ $targetLogDateLabel }}
+                </button>
+            @endif
+            <button type="button" @click="showNewEntryModal = true; $dispatch('new-transaction')"
+                class="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-3 rounded-2xl font-bold transition-all shadow-lg shadow-indigo-100 flex items-center gap-2 cursor-pointer">
                 <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
                     <path fill-rule="evenodd"
                         d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z"
@@ -357,19 +452,155 @@ new class extends Component {
                     class="w-full pl-12 pr-4 py-3 bg-white border border-slate-200 rounded-2xl text-sm focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all font-medium">
             </div>
 
-            <div class="flex flex-wrap gap-3 w-full md:w-auto">
-                <div
-                    class="flex items-center gap-2 bg-white border border-slate-200 rounded-2xl px-4 py-2 shadow-inner">
-                    <span class="text-[10px] font-black text-slate-400 uppercase">From</span>
-                    <input type="date" wire:model.live="fromDate"
-                        class="border-none p-0 text-sm font-bold focus:ring-0 cursor-pointer">
-                </div>
+            <div class="flex flex-wrap gap-3 w-full md:w-auto items-center">
+                @php
+                    $isSingleDayFilter = $fromDate && $fromDate === $toDate;
+                    $hasDateFilter = (bool) ($fromDate || $toDate);
+                    $dateFilterSummary = 'All Dates';
+                    if ($isSingleDayFilter) {
+                        try {
+                            $dateFilterSummary = \Carbon\Carbon::parse($fromDate)->format('d M, Y');
+                        } catch (\Throwable $e) {
+                            $dateFilterSummary = $fromDate;
+                        }
+                    } elseif ($fromDate && $toDate) {
+                        try {
+                            $dateFilterSummary = \Carbon\Carbon::parse($fromDate)->format('d M') . ' – ' . \Carbon\Carbon::parse($toDate)->format('d M, Y');
+                        } catch (\Throwable $e) {
+                            $dateFilterSummary = $fromDate . ' – ' . $toDate;
+                        }
+                    } elseif ($fromDate) {
+                        try {
+                            $dateFilterSummary = 'From ' . \Carbon\Carbon::parse($fromDate)->format('d M, Y');
+                        } catch (\Throwable $e) {
+                            $dateFilterSummary = 'From ' . $fromDate;
+                        }
+                    } elseif ($toDate) {
+                        try {
+                            $dateFilterSummary = 'Until ' . \Carbon\Carbon::parse($toDate)->format('d M, Y');
+                        } catch (\Throwable $e) {
+                            $dateFilterSummary = 'Until ' . $toDate;
+                        }
+                    }
+                @endphp
 
-                <div
-                    class="flex items-center gap-2 bg-white border border-slate-200 rounded-2xl px-4 py-2 shadow-inner">
-                    <span class="text-[10px] font-black text-slate-400 uppercase">To</span>
-                    <input type="date" wire:model.live="toDate"
-                        class="border-none p-0 text-sm font-bold focus:ring-0 cursor-pointer">
+                <!-- Smart Date Filter Popover + Quick Day Stepper -->
+                <div class="relative flex items-center"
+                    x-data="{ open: false }"
+                    @click.away="open = false"
+                    @keydown.escape.window="open = false">
+                    <div class="inline-flex items-center rounded-2xl border transition-all bg-white {{ $hasDateFilter ? 'border-indigo-300 ring-2 ring-indigo-50' : 'border-slate-200' }}">
+                        @if($isSingleDayFilter)
+                            <button type="button" wire:click="stepDate(-1)"
+                                class="px-2.5 py-3 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50/70 rounded-l-2xl transition-colors cursor-pointer"
+                                title="Previous Day">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M15 19l-7-7 7-7" />
+                                </svg>
+                            </button>
+                        @endif
+
+                        <button type="button" @click="open = !open"
+                            class="px-4 py-3 text-sm font-bold flex items-center gap-2 cursor-pointer transition-colors {{ $hasDateFilter ? 'text-indigo-700' : 'text-slate-700 hover:text-slate-900' }} {{ $isSingleDayFilter ? '' : 'rounded-2xl' }}">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 {{ $hasDateFilter ? 'text-indigo-500' : 'text-slate-400' }}" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                            </svg>
+                            <span class="whitespace-nowrap">{{ $dateFilterSummary }}</span>
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 text-slate-400 transition-transform" :class="open ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M19 9l-7 7-7-7" />
+                            </svg>
+                        </button>
+
+                        @if($isSingleDayFilter)
+                            <button type="button" wire:click="stepDate(1)"
+                                class="px-2.5 py-3 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50/70 rounded-r-2xl transition-colors cursor-pointer"
+                                title="Next Day">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7" />
+                                </svg>
+                            </button>
+                        @endif
+                    </div>
+
+                    <!-- Date Popover -->
+                    <div x-show="open" x-transition
+                        class="absolute left-0 md:right-0 md:left-auto top-full mt-2 w-80 sm:w-96 bg-white rounded-2xl shadow-2xl border border-slate-200 z-50 p-4 space-y-4"
+                        style="display: none;">
+                        <!-- Quick Presets -->
+                        <div class="space-y-2">
+                            <div class="flex items-center justify-between">
+                                <p class="text-[10px] font-black text-slate-400 uppercase tracking-widest">Quick Select</p>
+                                @if($hasDateFilter)
+                                    <button type="button" wire:click="clearDates" @click="open = false"
+                                        class="text-[11px] font-bold text-rose-500 hover:text-rose-700 cursor-pointer">
+                                        Clear
+                                    </button>
+                                @endif
+                            </div>
+                            <div class="grid grid-cols-3 gap-1.5">
+                                <button type="button" wire:click="applyDatePreset('today')" @click="open = false"
+                                    class="px-2.5 py-2 rounded-xl text-xs font-bold bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200/70 transition-all cursor-pointer">
+                                    Today
+                                </button>
+                                <button type="button" wire:click="applyDatePreset('yesterday')" @click="open = false"
+                                    class="px-2.5 py-2 rounded-xl text-xs font-bold bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200/70 transition-all cursor-pointer">
+                                    Yesterday
+                                </button>
+                                <button type="button" wire:click="applyDatePreset('last_7')" @click="open = false"
+                                    class="px-2.5 py-2 rounded-xl text-xs font-bold bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200/70 transition-all cursor-pointer">
+                                    Last 7 Days
+                                </button>
+                                <button type="button" wire:click="applyDatePreset('this_month')" @click="open = false"
+                                    class="px-2.5 py-2 rounded-xl text-xs font-bold bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200/70 transition-all cursor-pointer">
+                                    This Month
+                                </button>
+                                <button type="button" wire:click="applyDatePreset('last_month')" @click="open = false"
+                                    class="px-2.5 py-2 rounded-xl text-xs font-bold bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200/70 transition-all cursor-pointer">
+                                    Last Month
+                                </button>
+                                <button type="button" wire:click="applyDatePreset('this_year')" @click="open = false"
+                                    class="px-2.5 py-2 rounded-xl text-xs font-bold bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200/70 transition-all cursor-pointer">
+                                    This Year
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Single Specific Day Picker (1-click From=To) -->
+                        <div class="pt-3 border-t border-slate-100 space-y-1.5">
+                            <label class="text-[10px] font-black text-indigo-600 uppercase tracking-widest block">
+                                Jump to Specific Date (Single Day)
+                            </label>
+                            <input type="date"
+                                value="{{ $isSingleDayFilter ? $fromDate : '' }}"
+                                @change="$wire.setSingleDate($event.target.value); open = false"
+                                class="w-full px-3.5 py-2.5 bg-indigo-50/40 border border-indigo-200 rounded-xl text-sm font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none cursor-pointer">
+                        </div>
+
+                        <!-- Custom From / To Range -->
+                        <div class="pt-3 border-t border-slate-100 space-y-2">
+                            <p class="text-[10px] font-black text-slate-400 uppercase tracking-widest">Custom Date Range</p>
+                            <div class="grid grid-cols-2 gap-2.5">
+                                <div class="space-y-1">
+                                    <label class="text-[10px] font-bold text-slate-400 uppercase">From</label>
+                                    <input type="date" wire:model.live="fromDate"
+                                        class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500 outline-none cursor-pointer">
+                                </div>
+                                <div class="space-y-1">
+                                    <label class="text-[10px] font-bold text-slate-400 uppercase">To</label>
+                                    <input type="date" wire:model.live="toDate"
+                                        class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500 outline-none cursor-pointer">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="pt-2 flex justify-end">
+                            <button type="button" @click="open = false"
+                                class="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold cursor-pointer">
+                                Done
+                            </button>
+                        </div>
+                    </div>
                 </div>
 
                 <select wire:model.live="typeFilter"
@@ -772,6 +1003,18 @@ new class extends Component {
                                     </div>
                                     <p class="text-slate-400 font-bold uppercase tracking-widest text-xs">No transactions
                                         found</p>
+                                    @if($targetLogDate && $targetLogDateLabel)
+                                        <button type="button"
+                                            @click="showNewEntryModal = true; $dispatch('new-transaction', { date: '{{ $targetLogDate }}', accountId: '{{ $accountFilter }}' })"
+                                            class="mt-4 px-5 py-2.5 bg-[#ed760e] hover:bg-[#d8690d] text-white rounded-2xl font-bold text-xs shadow-md shadow-orange-100 transition-all inline-flex items-center gap-2 cursor-pointer">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
+                                                <path fill-rule="evenodd"
+                                                    d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z"
+                                                    clip-rule="evenodd" />
+                                            </svg>
+                                            Log Transaction for {{ $targetLogDateLabel }}
+                                        </button>
+                                    @endif
                                 </div>
                             </td>
                         </tr>
