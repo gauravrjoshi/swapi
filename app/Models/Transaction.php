@@ -68,20 +68,18 @@ class Transaction extends Model implements HasMedia
                 }
 
                 if ($userId) {
-                    if ($transaction->isDirty('tag_id')) {
-                        if ($transaction->tag_id !== null) {
-                            $tag = $tagService->resolveTag($userId, $transaction->tag_id);
-                            $transaction->tag = $tag?->name;
-                        } else {
-                            $transaction->tag = null;
-                        }
+                    if ($transaction->isDirty('tag_id') && $transaction->tag_id !== null) {
+                        $tag = $tagService->resolveTag($userId, $transaction->tag_id);
+                        $transaction->tag = $tag?->name;
                     } elseif ($transaction->isDirty('tag') || (!$transaction->exists && $transaction->tag_id === null)) {
-                        if ($transaction->tag !== null && trim($transaction->tag) !== '') {
+                        if ($transaction->tag !== null && trim((string) $transaction->tag) !== '') {
                             $tag = $tagService->resolveTag($userId, null, $transaction->tag);
                             $transaction->tag_id = $tag?->id;
                         } else {
                             $transaction->tag_id = null;
                         }
+                    } elseif ($transaction->isDirty('tag_id') && $transaction->tag_id === null && $transaction->exists) {
+                        $transaction->tag = null;
                     }
                 }
             }
@@ -141,8 +139,36 @@ class Transaction extends Model implements HasMedia
     }
 
     /**
+     * Whether this row is one leg (debit or credit) of a linked cross-user transfer.
+     */
+    public function isLinkedTransferLeg(): bool
+    {
+        return in_array($this->type, ['credit', 'debit'], true)
+            && !empty($this->from_account_id)
+            && !empty($this->to_account_id)
+            && !empty($this->ref_no);
+    }
+
+    /**
+     * Find the paired sibling leg (debit <-> credit) of a linked cross-user transfer.
+     */
+    public function findTransferSibling(): ?self
+    {
+        if (!$this->isLinkedTransferLeg()) {
+            return null;
+        }
+
+        $siblingType = $this->type === 'debit' ? 'credit' : 'debit';
+
+        return static::where('ref_no', $this->ref_no)
+            ->where('type', $siblingType)
+            ->where('id', '!=', $this->id)
+            ->first();
+    }
+
+    /**
      * Check if a user can manage (edit/delete) this transaction.
-     * A user can only manage transactions involving accounts they own.
+     * A user can only manage transactions involving accounts they own (including joint accounts).
      */
     public function canBeManagedBy($user): bool
     {
@@ -151,7 +177,7 @@ class Transaction extends Model implements HasMedia
         }
         $userId = is_object($user) ? (int) $user->id : (int) $user;
 
-        if ($this->type === 'transfer') {
+        if ($this->type === 'transfer' || $this->isLinkedTransferLeg()) {
             return ($this->fromAccount && $this->fromAccount->isOwnedBy($userId))
                 || ($this->toAccount && $this->toAccount->isOwnedBy($userId));
         }

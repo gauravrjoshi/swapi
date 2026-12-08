@@ -57,7 +57,7 @@ class TransactionService
                 if (!empty($data['from_account_id']) && !empty($data['to_account_id'])) {
                     $fromAccount = Account::withTrashed()->find($data['from_account_id']);
                     $toAccount = Account::withTrashed()->find($data['to_account_id']);
-                    if ($fromAccount && $toAccount && $fromAccount->user_id !== $toAccount->user_id) {
+                    if ($fromAccount && $toAccount && (int) $fromAccount->user_id !== (int) $toAccount->user_id) {
                         $isCrossUserTransfer = true;
                     }
                 }
@@ -65,6 +65,22 @@ class TransactionService
 
             if ($isCrossUserTransfer) {
                 $refNo = $data['ref_no'] ?? ('trf_' . \Illuminate\Support\Str::random(16));
+                $tagService = app(TagService::class);
+
+                $tagName = isset($data['tag']) && trim((string) $data['tag']) !== ''
+                    ? trim((string) $data['tag'])
+                    : null;
+
+                if ($tagName === null && !empty($data['tag_id'])) {
+                    $tagName = $tagService->resolveTag($fromAccount->user_id, $data['tag_id'])?->name;
+                }
+
+                $recipientTagId = $tagName !== null
+                    ? $tagService->resolveTag($toAccount->user_id, null, $tagName)?->id
+                    : null;
+                $senderTagId = $tagName !== null
+                    ? ($data['tag_id'] ?? $tagService->resolveTag($fromAccount->user_id, null, $tagName)?->id)
+                    : null;
 
                 // 1. Create Sibling (Credit) Transaction for Recipient
                 $siblingData = [
@@ -79,8 +95,8 @@ class TransactionService
                     'ref_no' => $refNo,
                     'order_id' => $data['order_id'] ?? null,
                     'remarks' => $data['remarks'] ?? null,
-                    'tag' => $data['tag'] ?? null,
-                    'tag_id' => null, // resolved scoped via saving hook
+                    'tag' => $tagName,
+                    'tag_id' => $recipientTagId,
                     'comment' => $data['comment'] ?? null,
                     'user_id' => $toAccount->user_id,
                     'description' => $data['description'] ?? null,
@@ -107,8 +123,8 @@ class TransactionService
                     'ref_no' => $refNo,
                     'order_id' => $data['order_id'] ?? null,
                     'remarks' => $data['remarks'] ?? null,
-                    'tag' => $data['tag'] ?? null,
-                    'tag_id' => $data['tag_id'] ?? null,
+                    'tag' => $tagName,
+                    'tag_id' => $senderTagId,
                     'comment' => $data['comment'] ?? null,
                     'user_id' => $fromAccount->user_id,
                     'description' => $data['description'] ?? null,
@@ -234,22 +250,18 @@ class TransactionService
     public function updateTransaction(Transaction $transaction, array $data): Transaction
     {
         return DB::transaction(function () use ($transaction, $data) {
-            // If the original transaction was a cross-user transfer, find and delete the sibling first to clean up old states
-            if (in_array($transaction->type, ['credit', 'debit']) && $transaction->from_account_id && $transaction->to_account_id && $transaction->ref_no) {
-                $siblingType = $transaction->type === 'debit' ? 'credit' : 'debit';
-                $sibling = Transaction::where('ref_no', $transaction->ref_no)
-                    ->where('type', $siblingType)
-                    ->where('id', '!=', $transaction->id)
-                    ->first();
+            $wasLinkedTransfer = $transaction->isLinkedTransferLeg();
+            $originalType = $transaction->type;
+            $originalFromAccountId = $transaction->from_account_id;
+            $originalToAccountId = $transaction->to_account_id;
+            $originalAccountId = $transaction->account_id;
 
-                if ($sibling) {
-                    $this->reverseBalanceImpact($sibling);
-                    $this->sendTransactionNotification($sibling, 'delete');
-                    $sibling->delete();
-                }
+            $existingSibling = $wasLinkedTransfer ? $transaction->findTransferSibling() : null;
+
+            // 1. Reverse old balance impacts on sibling (if any) and main transaction
+            if ($existingSibling) {
+                $this->reverseBalanceImpact($existingSibling);
             }
-
-            // 1. Reverse old impact of main transaction
             $this->reverseBalanceImpact($transaction);
 
             // 2. Apply defaults & setup
@@ -276,33 +288,81 @@ class TransactionService
                 }
             }
 
-            // Determine if the new/updated state is a cross-user transfer
+            // Determine if the updated state is a cross-user transfer.
+            // If editing a linked transfer leg (debit or credit) without changing its type or account
+            // (e.g., mobile API editing amount/description/tag on the received credit row), preserve the paired transfer.
             $isCrossUserTransfer = false;
             $fromAccount = null;
             $toAccount = null;
 
-            $wasTransfer = ($transaction->type === 'transfer' || (!empty($transaction->from_account_id) && !empty($transaction->to_account_id)));
-            $newType = $data['type'] ?? ($wasTransfer ? 'transfer' : $transaction->type);
-            $newFromAccountId = $data['from_account_id'] ?? $transaction->from_account_id;
-            $newToAccountId = $data['to_account_id'] ?? $transaction->to_account_id;
+            $keptSameLegTypeAndAccount = $wasLinkedTransfer
+                && (($data['type'] ?? $originalType) === $originalType)
+                && (empty($data['account_id']) || (int) $data['account_id'] === (int) $originalAccountId);
+
+            if ($keptSameLegTypeAndAccount) {
+                $newType = 'transfer';
+                $newFromAccountId = $data['from_account_id'] ?? $originalFromAccountId;
+                $newToAccountId = $data['to_account_id'] ?? $originalToAccountId;
+            } else {
+                $wasTransfer = ($originalType === 'transfer' || $wasLinkedTransfer);
+                $newType = $data['type'] ?? ($wasTransfer ? 'transfer' : $originalType);
+                $newFromAccountId = $data['from_account_id'] ?? $originalFromAccountId;
+                $newToAccountId = $data['to_account_id'] ?? $originalToAccountId;
+            }
 
             if ($newType === 'transfer' && !empty($newFromAccountId) && !empty($newToAccountId)) {
                 $fromAccount = Account::withTrashed()->find($newFromAccountId);
                 $toAccount = Account::withTrashed()->find($newToAccountId);
-                if ($fromAccount && $toAccount && $fromAccount->user_id !== $toAccount->user_id) {
+                if ($fromAccount && $toAccount && (int) $fromAccount->user_id !== (int) $toAccount->user_id) {
                     $isCrossUserTransfer = true;
                 }
             }
 
             if ($isCrossUserTransfer) {
-                // Generate or reuse ref_no
                 $refNo = $data['ref_no'] ?? $transaction->ref_no ?? ('trf_' . \Illuminate\Support\Str::random(16));
                 $amount = (float) ($data['amount'] ?? $transaction->amount);
+                $date = $data['date'] ?? $transaction->date->toDateString();
+                $time = $data['time'] ?? $transaction->time;
+                $orderId = array_key_exists('order_id', $data) ? $data['order_id'] : $transaction->order_id;
+                $remarks = array_key_exists('remarks', $data) ? $data['remarks'] : $transaction->remarks;
+                $comment = array_key_exists('comment', $data) ? $data['comment'] : $transaction->comment;
+                $description = array_key_exists('description', $data) ? $data['description'] : $transaction->description;
+                $tagName = array_key_exists('tag', $data) ? $data['tag'] : $transaction->tag;
 
-                // 1. Create/Recreate sibling (credit) for recipient
-                $siblingData = [
-                    'date' => $data['date'] ?? $transaction->date->toDateString(),
-                    'time' => $data['time'] ?? $transaction->time,
+                $tagService = app(TagService::class);
+                $debitTagId = ($tagName !== null && trim((string) $tagName) !== '')
+                    ? $tagService->resolveTag($fromAccount->user_id, null, $tagName)?->id
+                    : null;
+                $creditTagId = ($tagName !== null && trim((string) $tagName) !== '')
+                    ? $tagService->resolveTag($toAccount->user_id, null, $tagName)?->id
+                    : null;
+
+                $debitPayload = [
+                    'date' => $date,
+                    'time' => $time,
+                    'type' => 'debit',
+                    'account_id' => $fromAccount->id,
+                    'account' => $fromAccount->name,
+                    'from_account_id' => $fromAccount->id,
+                    'to_account_id' => $toAccount->id,
+                    'amount' => $amount,
+                    'ref_no' => $refNo,
+                    'order_id' => $orderId,
+                    'remarks' => $remarks,
+                    'tag' => $tagName,
+                    'tag_id' => $debitTagId,
+                    'comment' => $comment,
+                    'user_id' => $fromAccount->user_id,
+                    'description' => $description,
+                    'transaction_details' => $data['transaction_details'] ?? ("Transfer to " . ($toAccount->user?->name ?? 'User')),
+                    'other_transaction_details' => $toAccount->name,
+                    'from_account_running_balance' => null,
+                    'to_account_running_balance' => null,
+                ];
+
+                $creditPayload = [
+                    'date' => $date,
+                    'time' => $time,
                     'type' => 'credit',
                     'account_id' => $toAccount->id,
                     'account' => $toAccount->name,
@@ -310,42 +370,67 @@ class TransactionService
                     'to_account_id' => $toAccount->id,
                     'amount' => $amount,
                     'ref_no' => $refNo,
-                    'order_id' => $data['order_id'] ?? $transaction->order_id,
-                    'remarks' => $data['remarks'] ?? $transaction->remarks,
-                    'tag' => $data['tag'] ?? $transaction->tag,
-                    'tag_id' => null, // resolved scoped
-                    'comment' => $data['comment'] ?? $transaction->comment,
+                    'order_id' => $orderId,
+                    'remarks' => $remarks,
+                    'tag' => $tagName,
+                    'tag_id' => $creditTagId,
+                    'comment' => $comment,
                     'user_id' => $toAccount->user_id,
-                    'description' => $data['description'] ?? $transaction->description,
+                    'description' => $description,
                     'transaction_details' => $data['transaction_details'] ?? ("Transfer from " . ($fromAccount->user?->name ?? 'User')),
                     'other_transaction_details' => $fromAccount->name,
+                    'from_account_running_balance' => null,
+                    'to_account_running_balance' => null,
                 ];
 
-                $sibling = new Transaction($siblingData);
-                $sibling->save();
-                $sibling->running_balance = $this->updateBalance($toAccount->id, $amount);
-                $sibling->save();
-                $this->sendTransactionNotification($sibling, 'create');
+                // Update each leg in-place to preserve IDs, ownership, and receipts regardless of which leg was edited
+                if ($originalType === 'credit') {
+                    // Edited from the recipient (credit) leg: keep $transaction as credit, update/create debit sibling
+                    $transaction->update($creditPayload);
+                    $transaction->running_balance = $this->updateBalance($toAccount->id, $amount);
+                    $transaction->save();
+                    $this->sendTransactionNotification($transaction, 'update');
 
-                // 2. Update the main transaction to be the debit (primary) for sender
-                $data['type'] = 'debit';
-                $data['account_id'] = $fromAccount->id;
-                $data['account'] = $fromAccount->name;
-                $data['from_account_id'] = $fromAccount->id;
-                $data['to_account_id'] = $toAccount->id;
-                $data['ref_no'] = $refNo;
-                $data['transaction_details'] = $data['transaction_details'] ?? ("Transfer to " . ($toAccount->user?->name ?? 'User'));
-                $data['other_transaction_details'] = $toAccount->name;
+                    if ($existingSibling) {
+                        $existingSibling->update($debitPayload);
+                        $existingSibling->running_balance = $this->updateBalance($fromAccount->id, -$amount);
+                        $existingSibling->save();
+                        $this->sendTransactionNotification($existingSibling, 'update');
+                    } else {
+                        $debitSibling = new Transaction($debitPayload);
+                        $debitSibling->save();
+                        $debitSibling->running_balance = $this->updateBalance($fromAccount->id, -$amount);
+                        $debitSibling->save();
+                        $this->sendTransactionNotification($debitSibling, 'create');
+                    }
+                } else {
+                    // Edited from the sender (debit) leg or converted from a transfer: keep $transaction as debit, update/create credit sibling
+                    $transaction->update($debitPayload);
+                    $transaction->running_balance = $this->updateBalance($fromAccount->id, -$amount);
+                    $transaction->save();
+                    $this->sendTransactionNotification($transaction, 'update');
 
-                $transaction->update($data);
-                $transaction->running_balance = $this->updateBalance($fromAccount->id, -$amount);
-                $transaction->from_account_running_balance = null;
-                $transaction->to_account_running_balance = null;
-                $transaction->save();
-
-                $this->sendTransactionNotification($transaction, 'update');
+                    if ($existingSibling) {
+                        $existingSibling->update($creditPayload);
+                        $existingSibling->running_balance = $this->updateBalance($toAccount->id, $amount);
+                        $existingSibling->save();
+                        $this->sendTransactionNotification($existingSibling, 'update');
+                    } else {
+                        $creditSibling = new Transaction($creditPayload);
+                        $creditSibling->save();
+                        $creditSibling->running_balance = $this->updateBalance($toAccount->id, $amount);
+                        $creditSibling->save();
+                        $this->sendTransactionNotification($creditSibling, 'create');
+                    }
+                }
 
                 return $transaction;
+            }
+
+            // No longer a cross-user transfer: remove old sibling if one existed
+            if ($existingSibling) {
+                $this->sendTransactionNotification($existingSibling, 'delete');
+                $existingSibling->delete();
             }
 
             // Normal standard update flow (for self-transfer, credit, debit)

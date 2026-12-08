@@ -38,8 +38,10 @@ new class extends Component {
             $this->existingReceiptName = $media ? $media->file_name : null;
             $this->removeExistingReceipt = false;
 
+            $isTransferEdit = $transaction->type === 'transfer' || $transaction->isLinkedTransferLeg();
+
             $entry = [
-                'type' => $transaction->type,
+                'type' => $isTransferEdit ? 'transfer' : $transaction->type,
                 'amount' => $transaction->amount,
                 'date' => $transaction->date->format('Y-m-d'),
                 'time' => $transaction->time ? \Carbon\Carbon::parse($transaction->time)->format('H:i') : '',
@@ -50,7 +52,7 @@ new class extends Component {
                 'to_account_id' => ''
             ];
 
-            if ($transaction->type === 'transfer') {
+            if ($isTransferEdit) {
                 $entry['from_account_id'] = $transaction->from_account_id;
                 $entry['to_account_id'] = $transaction->to_account_id;
             } else {
@@ -85,8 +87,10 @@ new class extends Component {
             $this->existingReceiptName = $media ? $media->file_name : null;
             $this->removeExistingReceipt = false;
 
+            $isTransferEdit = $transaction->type === 'transfer' || $transaction->isLinkedTransferLeg();
+
             $entry = [
-                'type' => $transaction->type,
+                'type' => $isTransferEdit ? 'transfer' : $transaction->type,
                 'amount' => $transaction->amount,
                 'date' => $transaction->date->format('Y-m-d'),
                 'time' => $transaction->time ? \Carbon\Carbon::parse($transaction->time)->format('H:i') : '',
@@ -97,7 +101,7 @@ new class extends Component {
                 'to_account_id' => ''
             ];
 
-            if ($transaction->type === 'transfer') {
+            if ($isTransferEdit) {
                 $entry['from_account_id'] = $transaction->from_account_id;
                 $entry['to_account_id'] = $transaction->to_account_id;
             } else {
@@ -134,16 +138,24 @@ new class extends Component {
 
     public function addEntry()
     {
+        if (!empty($this->entries)) {
+            $lastEntry = end($this->entries);
+            if (empty($lastEntry['type'])) {
+                return;
+            }
+        }
+
+        $now = now();
         $this->entries[] = [
-            'type' => 'debit',
+            'type' => '',
             'amount' => '',
             'account_id' => Account::accessibleBy(Auth::id())->first()?->id ?? '',
             'from_account_id' => '',
             'to_account_id' => '',
             'description' => '',
             'tag' => '',
-            'date' => '',
-            'time' => '',
+            'date' => $now->format('Y-m-d'),
+            'time' => $now->format('H:i'),
         ];
     }
 
@@ -163,6 +175,13 @@ new class extends Component {
     {
         $this->entries[$index]['tag'] = $tagName;
         $this->tagSearch = '';
+
+        if ($tagName !== '' && str_contains(mb_strtolower(trim((string) $tagName)), 'transfer')) {
+            $this->entries[$index]['type'] = 'transfer';
+            if (empty($this->entries[$index]['from_account_id']) && !empty($this->entries[$index]['account_id'])) {
+                $this->entries[$index]['from_account_id'] = $this->entries[$index]['account_id'];
+            }
+        }
     }
 
     public function save(TransactionService $service)
@@ -180,7 +199,10 @@ new class extends Component {
             'receipts.*' => 'nullable|file|mimes:jpg,jpeg,png,webp,pdf|max:10240',
         ];
 
-        $this->validate($rules);
+        $this->validate($rules, [
+            'entries.*.type.required' => 'Please choose how you want to log this transaction (Expense, Income, or Transfer).',
+            'entries.*.type.in' => 'Please select Expense, Income, or Transfer.',
+        ]);
 
         // Custom validation logic per entry
         foreach ($this->entries as $index => $entry) {
@@ -264,7 +286,7 @@ new class extends Component {
             $this->removeExistingReceipt = false;
             $this->addEntry();
         } else {
-            return redirect()->to('/dashboard');
+            return redirect()->to('/transactions');
         }
     }
 
@@ -353,52 +375,158 @@ new class extends Component {
 
             <div class="space-y-6">
                 @foreach($entries as $index => $entry)
-                    <div x-data="{ currentType: @entangle('entries.' . $index . '.type').live }"
-                        class="p-6 md:p-8 bg-slate-50/60 rounded-3xl border border-slate-200/80 relative shadow-sm transition-all hover:shadow-md space-y-6">
+                    <div wire:key="tx-entry-{{ $index }}"
+                        x-data="{
+                            currentType: @entangle('entries.' . $index . '.type').live,
+                            isEditing: {{ $transactionId ? 'true' : 'false' }},
+                            selectType(t) {
+                                this.currentType = t;
+                                this.$nextTick(() => {
+                                    if (this.$refs.amountInput) {
+                                        this.$refs.amountInput.focus();
+                                    }
+                                });
+                            },
+                            initLocalDateTime() {
+                                if (this.isEditing) return;
+                                const now = new Date();
+                                const pad = (n) => String(n).padStart(2, '0');
+                                const localDate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+                                const localTime = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+                                $wire.set('entries.{{ $index }}.date', localDate, false);
+                                $wire.set('entries.{{ $index }}.time', localTime, false);
+                            }
+                        }"
+                        x-init="initLocalDateTime()"
+                        @new-transaction.window="isEditing = false; initLocalDateTime()"
+                        @edit-transaction.window="isEditing = true"
+                        class="p-6 md:p-8 bg-slate-50/60 rounded-3xl border transition-all shadow-sm hover:shadow-md space-y-6"
+                        :class="{
+                            'border-orange-200/90': currentType === 'debit',
+                            'border-emerald-200/90': currentType === 'credit',
+                            'border-sky-200/90': currentType === 'transfer',
+                            'border-slate-200/80': !currentType
+                        }">
 
-                        <!-- Top Bar: Type Selector & Remove Button -->
-                        <div class="flex items-center justify-between gap-4 border-b border-slate-200/60 pb-5">
-                            <div
-                                class="flex p-1.5 bg-white rounded-2xl w-full md:w-fit shadow-sm border border-slate-200/80">
-                                <button type="button" @click="currentType = 'debit'"
-                                    class="flex-1 md:flex-initial justify-center px-6 py-2.5 rounded-xl text-sm font-black transition-all flex items-center gap-2.5 cursor-pointer"
-                                    :class="currentType === 'debit' ? 'bg-orange-50 text-[#ed760e] ring-1 ring-[#ed760e]/20 shadow-xs' : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'">
-                                    <span class="h-2.5 w-2.5 rounded-full transition-colors"
-                                        :class="currentType === 'debit' ? 'bg-[#ed760e]' : 'bg-slate-300'"></span>
-                                    Expense
+                        <!-- Step 1: Explicit Transaction Type Chooser -->
+                        <div class="space-y-3 border-b border-slate-200/60 pb-5">
+                            <div class="flex items-center justify-between gap-3">
+                                <div>
+                                    <p class="text-xs font-black text-slate-700 uppercase tracking-wider">
+                                        How would you like to log this transaction? <span class="text-rose-500">*</span>
+                                    </p>
+                                    <p class="text-xs text-slate-400 font-medium mt-0.5">
+                                        <span x-show="!currentType">Choose Expense, Income, or Transfer to continue</span>
+                                        <span x-show="currentType === 'debit'" class="text-[#ed760e] font-semibold" style="display:none">Logging as Expense (Money Out)</span>
+                                        <span x-show="currentType === 'credit'" class="text-emerald-600 font-semibold" style="display:none">Logging as Income (Money In)</span>
+                                        <span x-show="currentType === 'transfer'" class="text-sky-600 font-semibold" style="display:none">Logging as Transfer (Between Accounts)</span>
+                                    </p>
+                                </div>
+
+                                @if(count($entries) > 1 && !$transactionId)
+                                    <button type="button" wire:click="removeEntry({{ $index }})"
+                                        class="h-10 w-10 rounded-xl bg-rose-50 text-rose-500 hover:bg-rose-100 transition-colors flex items-center justify-center shrink-0 cursor-pointer"
+                                        title="Remove Entry">
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24"
+                                            stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                        </svg>
+                                    </button>
+                                @endif
+                            </div>
+
+                            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                <!-- Expense Card -->
+                                <button type="button" @click="selectType('debit')"
+                                    class="p-4 rounded-2xl border-2 text-left transition-all flex items-center gap-3.5 cursor-pointer"
+                                    :class="currentType === 'debit'
+                                        ? 'bg-orange-50 border-[#ed760e] shadow-md shadow-orange-100/70'
+                                        : 'bg-white border-slate-200/80 hover:border-orange-300 hover:bg-orange-50/30'">
+                                    <div class="h-11 w-11 rounded-xl flex items-center justify-center shrink-0 transition-colors"
+                                        :class="currentType === 'debit' ? 'bg-[#ed760e] text-white' : 'bg-orange-50 text-[#ed760e]'">
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M17 13l-5 5m0 0l-5-5m5 5V6" />
+                                        </svg>
+                                    </div>
+                                    <div class="min-w-0">
+                                        <p class="text-sm font-black" :class="currentType === 'debit' ? 'text-[#ed760e]' : 'text-slate-800'">Expense</p>
+                                        <p class="text-[11px] font-medium text-slate-500 truncate">Spending, bills, purchases</p>
+                                    </div>
                                 </button>
-                                <button type="button" @click="currentType = 'credit'"
-                                    class="flex-1 md:flex-initial justify-center px-6 py-2.5 rounded-xl text-sm font-black transition-all flex items-center gap-2.5 cursor-pointer"
-                                    :class="currentType === 'credit' ? 'bg-emerald-50 text-emerald-600 ring-1 ring-emerald-500/20 shadow-xs' : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'">
-                                    <span class="h-2.5 w-2.5 rounded-full transition-colors"
-                                        :class="currentType === 'credit' ? 'bg-emerald-500' : 'bg-slate-300'"></span>
-                                    Income
+
+                                <!-- Income Card -->
+                                <button type="button" @click="selectType('credit')"
+                                    class="p-4 rounded-2xl border-2 text-left transition-all flex items-center gap-3.5 cursor-pointer"
+                                    :class="currentType === 'credit'
+                                        ? 'bg-emerald-50 border-emerald-500 shadow-md shadow-emerald-100/70'
+                                        : 'bg-white border-slate-200/80 hover:border-emerald-300 hover:bg-emerald-50/30'">
+                                    <div class="h-11 w-11 rounded-xl flex items-center justify-center shrink-0 transition-colors"
+                                        :class="currentType === 'credit' ? 'bg-emerald-600 text-white' : 'bg-emerald-50 text-emerald-600'">
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M7 11l5-5m0 0l5 5m-5-5v12" />
+                                        </svg>
+                                    </div>
+                                    <div class="min-w-0">
+                                        <p class="text-sm font-black" :class="currentType === 'credit' ? 'text-emerald-700' : 'text-slate-800'">Income</p>
+                                        <p class="text-[11px] font-medium text-slate-500 truncate">Salary, refunds, received</p>
+                                    </div>
                                 </button>
-                                <button type="button" @click="currentType = 'transfer'"
-                                    class="flex-1 md:flex-initial justify-center px-6 py-2.5 rounded-xl text-sm font-black transition-all flex items-center gap-2.5 cursor-pointer"
-                                    :class="currentType === 'transfer' ? 'bg-sky-50 text-[#56b6e9] ring-1 ring-[#56b6e9]/20 shadow-xs' : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'">
-                                    <span class="h-2.5 w-2.5 rounded-full transition-colors"
-                                        :class="currentType === 'transfer' ? 'bg-[#56b6e9]' : 'bg-slate-300'"></span>
-                                    Transfer
+
+                                <!-- Transfer Card -->
+                                <button type="button" @click="selectType('transfer')"
+                                    class="p-4 rounded-2xl border-2 text-left transition-all flex items-center gap-3.5 cursor-pointer"
+                                    :class="currentType === 'transfer'
+                                        ? 'bg-sky-50 border-[#56b6e9] shadow-md shadow-sky-100/70'
+                                        : 'bg-white border-slate-200/80 hover:border-sky-300 hover:bg-sky-50/30'">
+                                    <div class="h-11 w-11 rounded-xl flex items-center justify-center shrink-0 transition-colors"
+                                        :class="currentType === 'transfer' ? 'bg-[#56b6e9] text-white' : 'bg-sky-50 text-[#56b6e9]'">
+                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+                                        </svg>
+                                    </div>
+                                    <div class="min-w-0">
+                                        <p class="text-sm font-black" :class="currentType === 'transfer' ? 'text-sky-700' : 'text-slate-800'">Transfer</p>
+                                        <p class="text-[11px] font-medium text-slate-500 truncate">Between accounts or family</p>
+                                    </div>
                                 </button>
                             </div>
 
-                            @if(count($entries) > 1 && !$transactionId)
-                                <button type="button" wire:click="removeEntry({{ $index }})"
-                                    class="h-10 w-10 rounded-xl bg-rose-50 text-rose-500 hover:bg-rose-100 transition-colors flex items-center justify-center shrink-0 cursor-pointer"
-                                    title="Remove Entry">
-                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24"
-                                        stroke="currentColor">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                                    </svg>
-                                </button>
-                            @endif
+                            @error("entries.$index.type")
+                                <span class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span>
+                            @enderror
                         </div>
 
-                        <!-- Row 1: Date, Time, Amount -->
+                        <!-- Transaction Details (revealed once a type is chosen) -->
+                        <div x-show="currentType !== ''" x-transition class="space-y-6">
+                        <!-- Row 1: Amount FIRST, then Date & Time -->
                         <div class="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
-                            <!-- Date -->
+                            <!-- Amount (First Place) -->
+                            <div class="md:col-span-5 space-y-2">
+                                <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
+                                    Amount <span class="text-rose-500">*</span>
+                                </label>
+                                <div class="group relative">
+                                    <span
+                                        class="absolute left-4 top-1/2 -translate-y-1/2 font-black text-lg transition-colors"
+                                        :class="{
+                                            'text-rose-500': currentType === 'debit',
+                                            'text-emerald-500': currentType === 'credit',
+                                            'text-[#56b6e9]': currentType === 'transfer'
+                                        }">₹</span>
+                                    <input type="number" step="0.01" x-ref="amountInput" wire:model="entries.{{ $index }}.amount" required
+                                        class="w-full h-[52px] pl-10 pr-4 bg-white border border-slate-200 rounded-2xl focus:bg-white focus:ring-4 transition-all font-black text-lg shadow-xs outline-none tabular-nums"
+                                        :class="{
+                                            'text-rose-600 focus:ring-rose-50 focus:border-rose-500': currentType === 'debit',
+                                            'text-emerald-600 focus:ring-emerald-50 focus:border-emerald-500': currentType === 'credit',
+                                            'text-indigo-600 focus:ring-indigo-50 focus:border-indigo-500': currentType === 'transfer'
+                                        }" placeholder="0.00">
+                                </div>
+                                @error("entries.$index.amount") <span
+                                class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span> @enderror
+                            </div>
+
+                            <!-- Date (Auto-filled Today) -->
                             <div class="md:col-span-4 space-y-2">
                                 <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
                                     Date <span class="text-rose-500">*</span>
@@ -411,41 +539,16 @@ new class extends Component {
                                 class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span> @enderror
                             </div>
 
-                            <!-- Time -->
-                            <div class="md:col-span-4 space-y-2">
+                            <!-- Time (Auto-filled Current Time) -->
+                            <div class="md:col-span-3 space-y-2">
                                 <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
-                                    Time <span class="text-slate-300 font-semibold normal-case tracking-normal">(Optional)</span>
+                                    Time
                                 </label>
                                 <div class="relative">
                                     <input type="time" wire:model="entries.{{ $index }}.time"
                                         class="w-full h-[52px] px-4 bg-white border border-slate-200 rounded-2xl focus:bg-white focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all text-slate-900 font-bold text-sm shadow-xs outline-none">
                                 </div>
                                 @error("entries.$index.time") <span
-                                class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span> @enderror
-                            </div>
-
-                            <!-- Amount -->
-                            <div class="md:col-span-4 space-y-2">
-                                <label class="block text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">
-                                    Amount <span class="text-rose-500">*</span>
-                                </label>
-                                <div class="group relative">
-                                    <span
-                                        class="absolute left-4 top-1/2 -translate-y-1/2 font-black text-base transition-colors"
-                                        :class="{
-                                            'text-rose-500': currentType === 'debit',
-                                            'text-emerald-500': currentType === 'credit',
-                                            'text-[#56b6e9]': currentType === 'transfer'
-                                        }">₹</span>
-                                    <input type="number" step="0.01" wire:model="entries.{{ $index }}.amount" required
-                                        class="w-full h-[52px] pl-9 pr-4 bg-white border border-slate-200 rounded-2xl focus:bg-white focus:ring-4 transition-all font-black text-base shadow-xs outline-none"
-                                        :class="{
-                                            'text-rose-600 focus:ring-rose-50 focus:border-rose-500': currentType === 'debit',
-                                            'text-emerald-600 focus:ring-emerald-50 focus:border-emerald-500': currentType === 'credit',
-                                            'text-indigo-600 focus:ring-indigo-50 focus:border-indigo-500': currentType === 'transfer'
-                                        }" placeholder="0.00">
-                                </div>
-                                @error("entries.$index.amount") <span
                                 class="text-rose-500 text-xs font-bold px-1 block">{{ $message }}</span> @enderror
                             </div>
                         </div>
@@ -756,11 +859,16 @@ new class extends Component {
                                 @enderror
                             </div>
                         </div>
+                        </div>
                     </div>
                 @endforeach
             </div>
 
-            @if(!$transactionId)
+            @php
+                $allEntriesHaveType = !empty($entries) && collect($entries)->every(fn ($e) => !empty($e['type']));
+            @endphp
+
+            @if(!$transactionId && $allEntriesHaveType)
                 <div class="flex justify-center">
                     <button type="button" wire:click="addEntry"
                         class="flex items-center gap-2 px-6 py-3 rounded-2xl bg-indigo-50 text-indigo-600 font-bold hover:bg-indigo-100 transition-colors cursor-pointer text-sm">
@@ -776,7 +884,7 @@ new class extends Component {
 
             <div class="pt-6 flex justify-end items-center gap-4 border-t border-slate-100">
                 @if(!$isModal)
-                    <a href="/dashboard"
+                    <a href="/transactions"
                         class="px-8 py-3.5 rounded-2xl font-black text-slate-500 hover:text-slate-700 hover:bg-slate-100 transition-all text-center text-sm">
                         Cancel
                     </a>
@@ -786,8 +894,8 @@ new class extends Component {
                         Cancel
                     </button>
                 @endif
-                <button type="submit"
-                    class="px-10 py-3.5 rounded-2xl font-black text-white bg-[#ed760e] hover:bg-[#d8690d] transition-all shadow-xl shadow-orange-200/80 transform active:scale-95 text-base cursor-pointer">
+                <button type="submit" @disabled(!$allEntriesHaveType)
+                    class="px-10 py-3.5 rounded-2xl font-black text-white transition-all text-base {{ $allEntriesHaveType ? 'bg-[#ed760e] hover:bg-[#d8690d] shadow-xl shadow-orange-200/80 transform active:scale-95 cursor-pointer' : 'bg-slate-300 cursor-not-allowed' }}">
                     {{ $transactionId ? 'Update Record' : 'Save ' . (count($entries) > 1 ? 'Records' : 'Record') }}
                 </button>
             </div>
