@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Account;
+use App\Models\Transaction;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Livewire\Volt\Volt;
@@ -234,5 +235,180 @@ class AccountTest extends TestCase
             ->assertSee('Savings &amp; Reserve Accounts', false)
             ->assertSee('Investment Accounts')
             ->assertSee('Liabilities &amp; Owed', false);
+    }
+
+    public function test_joint_account_grants_full_shared_access_without_double_counting_workspace_net_worth()
+    {
+        app(\App\Services\RolePermissionService::class)->seedFromEnums();
+
+        $gaurav = User::factory()->create(['name' => 'Gaurav Joshi', 'is_admin' => false, 'unid' => 'ws-joint']);
+        $latika = User::factory()->create(['name' => 'Latika Joshi', 'is_admin' => false, 'unid' => 'ws-joint']);
+        $admin = User::factory()->create(['name' => 'Admin User', 'is_admin' => true, 'unid' => 'ws-joint']);
+
+        // Private account for Gaurav only
+        $privateAcc = Account::create([
+            'name' => 'Gaurav HDFC Private',
+            'balance' => 30000,
+            'initial_balance' => 30000,
+            'user_id' => $gaurav->id,
+            'account_type' => 'general',
+        ]);
+
+        // Gaurav creates a Joint Account (P&S Bank) with Latika via Livewire modal
+        $this->actingAs($gaurav);
+        Volt::test('account-management-component')
+            ->call('openCreate', 'savings')
+            ->set('name', 'P&S Punjab & Sind Bank')
+            ->set('initial_balance', 100000)
+            ->set('bank_name', 'Punjab & Sind Bank')
+            ->call('toggleHolder', $latika->id)
+            ->call('save')
+            ->assertSet('showModal', false);
+
+        $jointAcc = Account::with('holders')->where('name', 'P&S Punjab & Sind Bank')->firstOrFail();
+        $this->assertTrue($jointAcc->isJoint());
+        $this->assertTrue($jointAcc->isOwnedBy($gaurav));
+        $this->assertTrue($jointAcc->isOwnedBy($latika));
+        $this->assertEquals('Gaurav & Latika', $jointAcc->holder_names);
+
+        // Both Gaurav and Latika see the joint account on /accounts
+        $this->actingAs($latika)
+            ->get('/accounts')
+            ->assertOk()
+            ->assertSee('P&amp;S Punjab &amp; Sind Bank', false)
+            ->assertSee('Joint')
+            ->assertSee('Gaurav &amp; Latika', false)
+            ->assertDontSee('Gaurav HDFC Private');
+
+        // Workspace-wide dashboard counts joint account ONCE (100000 + 30000 = 130000, NOT 230000)
+        $this->actingAs($admin);
+        $workspaceDashboard = app(\App\Services\DashboardService::class)->getDashboardData(null);
+        $this->assertEquals(130000.0, $workspaceDashboard['netWorth']);
+
+        // Gaurav logs transactions on both his private account and the joint account
+        $privateTx = Transaction::create([
+            'user_id' => $gaurav->id,
+            'account_id' => $privateAcc->id,
+            'account' => $privateAcc->name,
+            'type' => 'debit',
+            'amount' => 500,
+            'date' => '2026-08-10',
+            'time' => '10:00:00',
+            'description' => 'Gaurav Private Coffee',
+            'transaction_details' => 'Gaurav Private Coffee',
+        ]);
+
+        $jointTx = Transaction::create([
+            'user_id' => $gaurav->id,
+            'account_id' => $jointAcc->id,
+            'account' => $jointAcc->name,
+            'type' => 'debit',
+            'amount' => 2500,
+            'date' => '2026-08-11',
+            'time' => '11:00:00',
+            'description' => 'Family Utility Bill',
+            'transaction_details' => 'Family Utility Bill',
+        ]);
+
+        // Latika sees the joint transaction (NOT Gaurav's private one) and has full edit/add/delete access on joint account
+        $this->actingAs($latika);
+        Volt::test('all-transactions-component')
+            ->assertSee('Family Utility Bill')
+            ->assertDontSee('Gaurav Private Coffee');
+
+        $this->assertTrue($jointTx->canBeManagedBy($latika));
+        $this->assertFalse($privateTx->canBeManagedBy($latika));
+
+        // Latika can view, update, and add transactions on the joint account via API, but not Gaurav's private tx
+        Sanctum::actingAs($latika, ['*']);
+        $this->getJson('/api/v1/transactions/' . $jointTx->id)->assertOk();
+        $this->getJson('/api/v1/transactions/' . $privateTx->id)->assertForbidden();
+
+        $this->postJson('/api/v1/transactions', [
+            'date' => '2026-08-12',
+            'time' => '12:00',
+            'type' => 'debit',
+            'account_id' => $jointAcc->id,
+            'amount' => 1200,
+            'description' => 'Latika Joint Grocery',
+        ])->assertStatus(201);
+
+        $this->putJson('/api/v1/transactions/' . $jointTx->id, [
+            'date' => '2026-08-11',
+            'time' => '11:00',
+            'type' => 'debit',
+            'account_id' => $jointAcc->id,
+            'amount' => 2600,
+            'description' => 'Family Utility Bill Updated',
+        ])->assertOk();
+
+        $this->deleteJson('/api/v1/transactions/' . $jointTx->id)->assertNoContent();
+    }
+
+    public function test_insurance_policy_account_uses_policy_metadata_and_net_worth_opt_in()
+    {
+        app(\App\Services\RolePermissionService::class)->seedFromEnums();
+
+        $gaurav = User::factory()->create(['name' => 'Gaurav Joshi', 'unid' => 'ws-ins']);
+        $latika = User::factory()->create(['name' => 'Latika Joshi', 'unid' => 'ws-ins']);
+
+        Account::create([
+            'name' => 'HDFC Bank',
+            'balance' => 50000,
+            'initial_balance' => 50000,
+            'user_id' => $gaurav->id,
+            'account_type' => 'general',
+        ]);
+
+        // Create STAR Health Policy (joint, excluded from net worth by default)
+        $this->actingAs($gaurav);
+        Volt::test('account-management-component')
+            ->call('openCreate', 'insurance')
+            ->assertSet('include_in_net_worth', false)
+            ->set('name', 'STAR Health Policy')
+            ->set('initial_balance', 25000)
+            ->call('toggleHolder', $latika->id)
+            ->set('meta.provider', 'Star Health Insurance')
+            ->set('meta.policy_number', 'STAR-2026-9988')
+            ->set('meta.policy_type', 'health')
+            ->set('meta.sum_assured', '1000000')
+            ->set('meta.premium_amount', '18500')
+            ->set('meta.renewal_date', '2027-04-15')
+            ->call('save')
+            ->assertSet('showModal', false);
+
+        $starPolicy = Account::with('holders')->where('name', 'STAR Health Policy')->firstOrFail();
+        $this->assertEquals('insurance', $starPolicy->account_type);
+        $this->assertFalse($starPolicy->countsInNetWorth());
+        $this->assertTrue($starPolicy->isJoint());
+        $this->assertEquals('Star Health Insurance', $starPolicy->meta['provider']);
+        $this->assertEquals('STAR-2026-9988', $starPolicy->meta['policy_number']);
+        $this->assertNull($starPolicy->ifsc_code);
+
+        // Create LIC Policy opted IN to Net Worth (surrender / fund value = 75000)
+        Volt::test('account-management-component')
+            ->call('openCreate', 'insurance')
+            ->set('name', 'LIC Jeevan Anand')
+            ->set('initial_balance', 75000)
+            ->set('include_in_net_worth', true)
+            ->set('meta.provider', 'LIC of India')
+            ->set('meta.policy_type', 'life')
+            ->call('save');
+
+        // Dashboard Net Worth = 50000 (HDFC) + 75000 (LIC opted-in) = 125000 (STAR Health 25000 excluded!)
+        $dashboard = app(\App\Services\DashboardService::class)->getDashboardData($gaurav->id);
+        $this->assertEquals(125000.0, $dashboard['totalAssets']);
+        $this->assertEquals(125000.0, $dashboard['netWorth']);
+
+        // Accounts page renders Insurance & Policies section with policy details and Not in Net Worth badge
+        $this->actingAs($gaurav)
+            ->get('/accounts')
+            ->assertOk()
+            ->assertSee('Insurance &amp; Policies', false)
+            ->assertSee('STAR Health Policy')
+            ->assertSee('Star Health Insurance')
+            ->assertSee('#STAR-2026-9988')
+            ->assertSee('Not in Net Worth')
+            ->assertSee('Gaurav &amp; Latika', false);
     }
 }

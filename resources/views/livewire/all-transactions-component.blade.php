@@ -304,7 +304,7 @@ new class extends Component {
             ], 20),
             'canViewAllTransactions' => $canViewAllTransactions,
             'users' => $canViewAllTransactions ? \App\Models\User::orderBy('name')->get() : collect(),
-            'accounts' => \App\Models\Account::orderBy('name')->get(),
+            'accounts' => \App\Models\Account::with(['user', 'holders'])->orderBy('name')->get(),
             'tags' => app(App\Services\TagService::class)->getTags(auth()->id()),
             'recurringNames' => $recurringNames,
         ];

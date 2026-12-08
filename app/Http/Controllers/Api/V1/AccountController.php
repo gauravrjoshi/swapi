@@ -27,7 +27,7 @@ class AccountController extends Controller
         if ($workspaceWide) {
             $authId = (int) $request->user()->id;
             $accounts->transform(function ($account) use ($authId) {
-                if ((int) $account->user_id !== $authId) {
+                if (!$account->isOwnedBy($authId)) {
                     $account->balance = 0;
                 }
                 return $account;
@@ -52,7 +52,11 @@ class AccountController extends Controller
             'ifsc_code' => 'nullable|string|max:255',
             'branch_address' => 'nullable|string|max:1000',
             'remarks' => 'nullable|string|max:1000',
-            'account_type' => 'nullable|string|in:salary,general,savings,cash,investment,liability',
+            'account_type' => 'nullable|string|in:salary,general,savings,cash,investment,liability,insurance',
+            'include_in_net_worth' => 'nullable|boolean',
+            'meta' => 'nullable|array',
+            'holder_ids' => 'nullable|array',
+            'holder_ids.*' => 'integer|exists:users,id',
         ]);
 
         $validated['user_id'] = $request->user()->id;
@@ -94,7 +98,11 @@ class AccountController extends Controller
             'ifsc_code' => 'nullable|string|max:255',
             'branch_address' => 'nullable|string|max:1000',
             'remarks' => 'nullable|string|max:1000',
-            'account_type' => 'nullable|string|in:salary,general,savings,cash,investment,liability',
+            'account_type' => 'nullable|string|in:salary,general,savings,cash,investment,liability,insurance',
+            'include_in_net_worth' => 'nullable|boolean',
+            'meta' => 'nullable|array',
+            'holder_ids' => 'nullable|array',
+            'holder_ids.*' => 'integer|exists:users,id',
         ]);
 
         $account = $this->accountService->updateAccount($account, $validated);

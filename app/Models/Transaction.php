@@ -146,19 +146,17 @@ class Transaction extends Model implements HasMedia
      */
     public function canBeManagedBy($user): bool
     {
-        if (!$user)
+        if (!$user) {
             return false;
-        $userId = is_object($user) ? $user->id : $user;
+        }
+        $userId = is_object($user) ? (int) $user->id : (int) $user;
 
         if ($this->type === 'transfer') {
-            // For transfers, if you own either account, you can manage it? 
-            // The prompt says "latika can only add transactions entry related to it"
-            // So if she owns the source or destination, she should be able to manage it.
-            return ($this->fromAccount && $this->fromAccount->user_id == $userId) ||
-                ($this->toAccount && $this->toAccount->user_id == $userId);
+            return ($this->fromAccount && $this->fromAccount->isOwnedBy($userId))
+                || ($this->toAccount && $this->toAccount->isOwnedBy($userId));
         }
 
-        return $this->mainAccount && $this->mainAccount->user_id == $userId;
+        return $this->mainAccount && $this->mainAccount->isOwnedBy($userId);
     }
 
     public function getActivitylogOptions(): LogOptions

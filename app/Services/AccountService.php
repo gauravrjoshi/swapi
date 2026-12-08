@@ -23,14 +23,14 @@ class AccountService
      */
     public function getAccounts(?int $userId = null, bool $workspaceWide = false): Collection
     {
-        $query = Account::with('user')
+        $query = Account::with(['user', 'holders'])
             ->orderBy('account_type', 'asc')
             ->orderBy('name', 'asc');
 
         if (!$workspaceWide) {
             $userId = $userId ?? auth()->id();
             if ($userId) {
-                $query->where('user_id', $userId);
+                $query->accessibleBy((int) $userId);
             }
         }
 
@@ -45,7 +45,14 @@ class AccountService
      */
     public function createAccount(array $data): Account
     {
+        $holderIds = $this->normalizeHolderIds($data['holder_ids'] ?? null);
+        unset($data['holder_ids']);
+
         $data['user_id'] = $data['user_id'] ?? auth()->id();
+
+        if (!empty($holderIds) && !in_array((int) $data['user_id'], $holderIds, true)) {
+            $data['user_id'] = $holderIds[0];
+        }
 
         if (isset($data['account_type'])) {
             $data['is_savings'] = ($data['account_type'] === 'savings');
@@ -54,6 +61,10 @@ class AccountService
         } else {
             $data['account_type'] = 'general';
             $data['is_savings'] = false;
+        }
+
+        if (!array_key_exists('include_in_net_worth', $data) || $data['include_in_net_worth'] === null) {
+            $data['include_in_net_worth'] = ($data['account_type'] !== 'insurance');
         }
 
         if (!isset($data['balance']) && isset($data['initial_balance'])) {
@@ -65,6 +76,15 @@ class AccountService
         }
 
         $account = Account::create($data);
+
+        $syncIds = !empty($holderIds)
+            ? $holderIds
+            : ($account->user_id ? [(int) $account->user_id] : []);
+        if (!empty($syncIds)) {
+            $account->holders()->sync($syncIds);
+        }
+
+        $account->load(['user', 'holders']);
         $this->sendAccountNotification($account, 'created');
         return $account;
     }
@@ -78,6 +98,14 @@ class AccountService
      */
     public function updateAccount(Account $account, array $data): Account
     {
+        $hasHolderIds = array_key_exists('holder_ids', $data);
+        $holderIds = $hasHolderIds ? $this->normalizeHolderIds($data['holder_ids']) : null;
+        unset($data['holder_ids']);
+
+        if ($hasHolderIds && !empty($holderIds) && !in_array((int) $account->user_id, $holderIds, true)) {
+            $data['user_id'] = $holderIds[0];
+        }
+
         if (isset($data['account_type'])) {
             $data['is_savings'] = ($data['account_type'] === 'savings');
         } elseif (isset($data['is_savings'])) {
@@ -85,8 +113,38 @@ class AccountService
         }
 
         $account->update($data);
+
+        if ($hasHolderIds) {
+            $syncIds = !empty($holderIds)
+                ? $holderIds
+                : ($account->user_id ? [(int) $account->user_id] : []);
+            $account->holders()->sync($syncIds);
+        }
+
+        $account->load(['user', 'holders']);
         $this->sendAccountNotification($account, 'updated');
         return $account;
+    }
+
+    /**
+     * Normalize holder IDs to valid users in the active workspace.
+     */
+    protected function normalizeHolderIds($holderIds): array
+    {
+        if (!is_array($holderIds)) {
+            return [];
+        }
+
+        $cleanIds = array_values(array_unique(array_filter(array_map('intval', $holderIds))));
+        if (empty($cleanIds)) {
+            return [];
+        }
+
+        return \App\Models\User::whereIn('id', $cleanIds)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->all();
     }
 
     /**
@@ -111,7 +169,7 @@ class AccountService
     public function findByName(string $name, int $userId): ?Account
     {
         return Account::where('name', 'like', trim($name))
-            ->where('user_id', $userId)
+            ->accessibleBy($userId)
             ->first();
     }
 
@@ -124,16 +182,15 @@ class AccountService
      */
     protected function sendAccountNotification(Account $account, string $action): void
     {
-        $owner = $account->user;
-        $ownerName = $owner->name ?? 'User';
+        $holderNames = $account->holder_names ?: ($account->user->name ?? 'User');
 
         $title = "Account Alert: " . ucfirst($action);
-        $body = "Account '{$account->name}' has been {$action} for {$ownerName}.";
+        $body = "Account '{$account->name}' has been {$action} for {$holderNames}.";
 
         $this->notificationService->broadcast($title, $body, [
             'account_id' => (string) $account->id,
             'type' => 'account',
             'action' => $action
-        ], $owner ? [$owner->id] : []);
+        ], $account->getAllHolderIds());
     }
 }

@@ -4,6 +4,7 @@ use Livewire\Volt\Component;
 use Livewire\Attributes\Url;
 use App\Models\Account;
 use App\Models\Transaction;
+use App\Models\User;
 use App\Services\AccountService;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -15,7 +16,7 @@ new class extends Component
     // Filter & View state
     public string $search = '';
     #[Url]
-    public string $typeFilter = 'all'; // all | salary | general | savings | cash | investment | liability
+    public string $typeFilter = 'all'; // all | salary | general | savings | cash | investment | liability | insurance
     public string $sortBy = 'name_asc'; // name_asc | balance_desc | balance_asc
     public bool $grouped = true;
 
@@ -29,6 +30,8 @@ new class extends Component
     public $initial_balance = 0;
     public $balance = 0;
     public $account_type = 'savings';
+    public bool $include_in_net_worth = true;
+    public array $holder_ids = [];
     public $bank_name;
     public $account_holder_name;
     public $account_number;
@@ -36,9 +39,77 @@ new class extends Component
     public $branch_address;
     public $remarks;
 
+    // Dynamic type-specific metadata
+    public array $meta = [
+        'provider' => '',
+        'policy_number' => '',
+        'policy_type' => 'health',
+        'sum_assured' => '',
+        'premium_amount' => '',
+        'premium_frequency' => 'yearly',
+        'renewal_date' => '',
+        'maturity_date' => '',
+        'nominee' => '',
+        'agent_contact' => '',
+        'folio_number' => '',
+        'lender' => '',
+        'loan_or_card_number' => '',
+        'interest_rate' => '',
+        'due_day' => '',
+        'location' => '',
+    ];
+
     // Other modals
     public $sharingAccountId = null;
     public $confirmingDeletionId = null;
+
+    protected function defaultMeta(): array
+    {
+        return [
+            'provider' => '',
+            'policy_number' => '',
+            'policy_type' => 'health',
+            'sum_assured' => '',
+            'premium_amount' => '',
+            'premium_frequency' => 'yearly',
+            'renewal_date' => '',
+            'maturity_date' => '',
+            'nominee' => '',
+            'agent_contact' => '',
+            'folio_number' => '',
+            'lender' => '',
+            'loan_or_card_number' => '',
+            'interest_rate' => '',
+            'due_day' => '',
+            'location' => '',
+        ];
+    }
+
+    public function updatedAccountType($value): void
+    {
+        if (!$this->isEdit) {
+            $this->include_in_net_worth = ($value !== 'insurance');
+        } elseif ($value === 'insurance' && $this->formAccountId) {
+            $existing = Account::find($this->formAccountId);
+            if ($existing && $existing->account_type !== 'insurance') {
+                $this->include_in_net_worth = false;
+            }
+        }
+    }
+
+    public function toggleHolder(int $userId): void
+    {
+        $ids = array_map('intval', $this->holder_ids);
+        if (in_array($userId, $ids, true)) {
+            if (count($ids) <= 1) {
+                return; // Keep at least one holder
+            }
+            $ids = array_values(array_diff($ids, [$userId]));
+        } else {
+            $ids[] = $userId;
+        }
+        $this->holder_ids = $ids;
+    }
 
     public function openCreate($defaultType = null)
     {
@@ -47,14 +118,17 @@ new class extends Component
         $this->account_type = in_array($defaultType, Account::TYPES, true)
             ? $defaultType
             : (in_array($this->typeFilter, Account::TYPES, true) ? $this->typeFilter : 'general');
+        $this->include_in_net_worth = ($this->account_type !== 'insurance');
+        $this->holder_ids = [(int) Auth::id()];
+        $this->meta = $this->defaultMeta();
         $this->isEdit = false;
         $this->showModal = true;
     }
 
     public function openEdit($id)
     {
-        $account = Account::findOrFail($id);
-        if ($account->user_id != Auth::id() && !Auth::user()->is_admin) {
+        $account = Account::with(['user', 'holders'])->findOrFail($id);
+        if (!$account->isOwnedBy(Auth::id()) && !Auth::user()->is_admin) {
             session()->flash('account-error', 'No permission to edit this account.');
             return;
         }
@@ -64,23 +138,83 @@ new class extends Component
         $this->balance = $account->balance;
         $this->initial_balance = $account->initial_balance ?? 0;
         $this->account_type = $this->resolveAccountType($account);
+        $this->include_in_net_worth = $account->countsInNetWorth();
+        $this->holder_ids = $account->getAllHolderIds();
         $this->bank_name = $account->bank_name;
         $this->account_holder_name = $account->account_holder_name;
         $this->account_number = $account->account_number;
         $this->ifsc_code = $account->ifsc_code;
         $this->branch_address = $account->branch_address;
         $this->remarks = $account->remarks;
+        $this->meta = array_merge($this->defaultMeta(), is_array($account->meta) ? $account->meta : []);
         $this->isEdit = true;
         $this->showModal = true;
     }
 
+    protected function cleanedMetaForType(string $type): ?array
+    {
+        $allowedKeys = match ($type) {
+            'insurance' => ['provider', 'policy_number', 'policy_type', 'sum_assured', 'premium_amount', 'premium_frequency', 'renewal_date', 'maturity_date', 'nominee', 'agent_contact'],
+            'investment' => ['provider', 'folio_number', 'nominee', 'maturity_date'],
+            'liability' => ['lender', 'loan_or_card_number', 'interest_rate', 'due_day'],
+            'cash' => ['location'],
+            default => [],
+        };
+
+        if (empty($allowedKeys)) {
+            return null;
+        }
+
+        $clean = [];
+        foreach ($allowedKeys as $key) {
+            $val = $this->meta[$key] ?? null;
+            if (is_string($val)) {
+                $val = trim($val);
+            }
+            if ($val !== null && $val !== '') {
+                $clean[$key] = $val;
+            }
+        }
+
+        return empty($clean) ? null : $clean;
+    }
+
     public function save(AccountService $accountService)
     {
+        $user = Auth::user();
+        $typesRule = 'required|in:' . implode(',', Account::TYPES);
+        $cleanHolderIds = array_values(array_unique(array_filter(array_map('intval', $this->holder_ids))));
+        if (empty($cleanHolderIds)) {
+            $cleanHolderIds = [(int) Auth::id()];
+        }
+
+        $metaPayload = $this->cleanedMetaForType($this->account_type);
+        $isBank = in_array($this->account_type, Account::BANK_TYPES, true);
+
+        $commonPayload = [
+            'name' => $this->name,
+            'account_type' => $this->account_type,
+            'include_in_net_worth' => $this->account_type === 'insurance' ? (bool) $this->include_in_net_worth : true,
+            'holder_ids' => $cleanHolderIds,
+            'bank_name' => $isBank ? $this->bank_name : null,
+            'account_holder_name' => $isBank ? $this->account_holder_name : null,
+            'account_number' => $isBank ? $this->account_number : null,
+            'ifsc_code' => $isBank ? $this->ifsc_code : null,
+            'branch_address' => $isBank ? $this->branch_address : null,
+            'remarks' => $this->remarks,
+            'meta' => $metaPayload,
+        ];
+
+        $uniqueNameRule = Rule::unique('accounts', 'name')
+            ->where(fn ($q) => $q->whereNull('deleted_at')->whereIn('user_id', function ($query) use ($user) {
+                $query->select('id')->from('users')->where('unid', $user->unid);
+            }));
+
         if ($this->isEdit) {
             $this->validate([
-                'name' => ['required', 'string', 'max:255', Rule::unique('accounts', 'name')->where(fn ($q) => $q->where('user_id', Auth::id()))->ignore($this->formAccountId)],
+                'name' => ['required', 'string', 'max:255', $uniqueNameRule->ignore($this->formAccountId)],
                 'balance' => 'required|numeric',
-                'account_type' => 'required|in:salary,general,savings,cash,investment,liability',
+                'account_type' => $typesRule,
                 'bank_name' => 'nullable|string|max:255',
                 'account_holder_name' => 'nullable|string|max:255',
                 'account_number' => 'nullable|string|max:255',
@@ -88,24 +222,20 @@ new class extends Component
                 'branch_address' => 'nullable|string|max:500',
                 'remarks' => 'nullable|string|max:1000',
             ]);
-            $account = Account::findOrFail($this->formAccountId);
-            $accountService->updateAccount($account, [
-                'name' => $this->name,
+            $account = Account::with(['user', 'holders'])->findOrFail($this->formAccountId);
+            if (!$account->isOwnedBy(Auth::id()) && !Auth::user()->is_admin) {
+                session()->flash('account-error', 'No permission to edit this account.');
+                return;
+            }
+            $accountService->updateAccount($account, array_merge($commonPayload, [
                 'balance' => $this->balance,
-                'account_type' => $this->account_type,
-                'bank_name' => $this->bank_name,
-                'account_holder_name' => $this->account_holder_name,
-                'account_number' => $this->account_number,
-                'ifsc_code' => $this->ifsc_code,
-                'branch_address' => $this->branch_address,
-                'remarks' => $this->remarks,
-            ]);
+            ]));
             session()->flash('account-message', 'Account updated successfully.');
         } else {
             $this->validate([
-                'name' => ['required', 'string', 'max:255', Rule::unique('accounts', 'name')->where(fn ($q) => $q->where('user_id', Auth::id()))],
+                'name' => ['required', 'string', 'max:255', $uniqueNameRule],
                 'initial_balance' => 'required|numeric',
-                'account_type' => 'required|in:salary,general,savings,cash,investment,liability',
+                'account_type' => $typesRule,
                 'bank_name' => 'nullable|string|max:255',
                 'account_holder_name' => 'nullable|string|max:255',
                 'account_number' => 'nullable|string|max:255',
@@ -113,18 +243,10 @@ new class extends Component
                 'branch_address' => 'nullable|string|max:500',
                 'remarks' => 'nullable|string|max:1000',
             ]);
-            $accountService->createAccount([
-                'name' => $this->name,
+            $accountService->createAccount(array_merge($commonPayload, [
                 'initial_balance' => $this->initial_balance,
-                'account_type' => $this->account_type,
-                'bank_name' => $this->bank_name,
-                'account_holder_name' => $this->account_holder_name,
-                'account_number' => $this->account_number,
-                'ifsc_code' => $this->ifsc_code,
-                'branch_address' => $this->branch_address,
-                'remarks' => $this->remarks,
                 'user_id' => Auth::id(),
-            ]);
+            ]));
             session()->flash('account-message', 'Account created successfully.');
         }
         $this->showModal = false;
@@ -223,6 +345,7 @@ new class extends Component
             'savings' => 0.0,
             'investment' => 0.0,
             'liability' => 0.0,
+            'insurance' => 0.0,
         ];
         $typeCounts = [
             'all' => $allAccounts->count(),
@@ -232,7 +355,10 @@ new class extends Component
             'savings' => 0,
             'investment' => 0,
             'liability' => 0,
+            'insurance' => 0,
         ];
+
+        $includedInsuranceTotal = 0.0;
 
         foreach ($allAccounts as $acc) {
             $resolvedType = $this->resolveAccountType($acc);
@@ -241,11 +367,15 @@ new class extends Component
 
             $typeTotals[$resolvedType] += (float) $acc->balance;
             $typeCounts[$resolvedType]++;
+
+            if ($resolvedType === 'insurance' && $acc->countsInNetWorth()) {
+                $includedInsuranceTotal += (float) $acc->balance;
+            }
         }
 
         $totalLiquid = $typeTotals['salary'] + $typeTotals['general'] + $typeTotals['cash'];
         $totalWealth = $typeTotals['savings'] + $typeTotals['investment'];
-        $totalAssets = $totalLiquid + $totalWealth;
+        $totalAssets = $totalLiquid + $totalWealth + $includedInsuranceTotal;
         $netWorth = $totalAssets - $typeTotals['liability'];
 
         $searchTerm = mb_strtolower(trim($this->search));
@@ -255,7 +385,8 @@ new class extends Component
             }
 
             if ($searchTerm !== '') {
-                $haystack = mb_strtolower(implode(' ', array_filter([
+                $metaValues = is_array($acc->meta) ? array_values($acc->meta) : [];
+                $haystack = mb_strtolower(implode(' ', array_filter(array_merge([
                     $acc->name,
                     $acc->bank_name,
                     $acc->account_holder_name,
@@ -263,7 +394,9 @@ new class extends Component
                     $acc->ifsc_code,
                     $acc->remarks,
                     $acc->user?->name,
-                ])));
+                    $acc->holder_names,
+                    $acc->is_joint ? 'joint' : '',
+                ], $metaValues))));
                 if (!str_contains($haystack, $searchTerm)) {
                     return false;
                 }
@@ -286,6 +419,7 @@ new class extends Component
             'cash' => $filtered->where('resolved_type', 'cash')->values(),
             'savings' => $filtered->where('resolved_type', 'savings')->values(),
             'investment' => $filtered->where('resolved_type', 'investment')->values(),
+            'insurance' => $filtered->where('resolved_type', 'insurance')->values(),
             'liability' => $filtered->where('resolved_type', 'liability')->values(),
         ];
 
@@ -294,8 +428,10 @@ new class extends Component
             : null;
 
         $shareAccount = $this->sharingAccountId
-            ? ($allAccounts->firstWhere('id', $this->sharingAccountId) ?? Account::find($this->sharingAccountId))
+            ? ($allAccounts->firstWhere('id', $this->sharingAccountId) ?? Account::with(['user', 'holders'])->find($this->sharingAccountId))
             : null;
+
+        $workspaceUsers = User::orderBy('name')->get(['id', 'name', 'email']);
 
         return [
             'accounts' => $filtered,
@@ -309,6 +445,7 @@ new class extends Component
             'netWorth' => $netWorth,
             'deletingAccount' => $deletingAccount,
             'shareAccount' => $shareAccount,
+            'workspaceUsers' => $workspaceUsers,
         ];
     }
 };
@@ -324,7 +461,7 @@ new class extends Component
                     {{ $totalAccountsCount }} {{ Str::plural('Account', $totalAccountsCount) }}
                 </span>
             </div>
-            <p class="text-slate-500 mt-1">Manage your salary, general, cash, savings, investment, and liability accounts by type</p>
+            <p class="text-slate-500 mt-1">Manage your bank, cash, savings, investment, insurance policy, and liability accounts — individual or joint</p>
         </div>
 
         <button type="button" wire:click="openCreate"
@@ -420,7 +557,7 @@ new class extends Component
                     </svg>
                 </span>
                 <input type="text" wire:model.live.debounce.250ms="search"
-                    placeholder="Search account name, bank, IFSC, or holder..."
+                    placeholder="Search account, bank, insurer, policy no., holder, or 'joint'..."
                     class="w-full pl-11 pr-4 py-2.5 bg-white border border-slate-200 rounded-2xl text-sm font-medium text-slate-800 focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all">
             </div>
 
@@ -435,6 +572,7 @@ new class extends Component
                             'cash' => ['label' => 'Cash / Wallet', 'count' => $typeCounts['cash'], 'active' => 'bg-amber-500 text-white border-amber-500'],
                             'savings' => ['label' => 'Savings', 'count' => $typeCounts['savings'], 'active' => 'bg-emerald-600 text-white border-emerald-600'],
                             'investment' => ['label' => 'Investment', 'count' => $typeCounts['investment'], 'active' => 'bg-purple-600 text-white border-purple-600'],
+                            'insurance' => ['label' => 'Insurance / Policy', 'count' => $typeCounts['insurance'], 'active' => 'bg-teal-600 text-white border-teal-600'],
                             'liability' => ['label' => 'Liabilities', 'count' => $typeCounts['liability'], 'active' => 'bg-rose-600 text-white border-rose-600'],
                         ];
                     @endphp
@@ -513,6 +651,14 @@ new class extends Component
                     'pill' => 'bg-purple-50 text-purple-700 border-purple-200/70',
                     'headerBg' => 'bg-purple-50/40',
                 ],
+                'insurance' => [
+                    'title' => 'Insurance & Policies',
+                    'label' => 'Insurance / Policy',
+                    'dot' => 'bg-teal-500',
+                    'text' => 'text-teal-700',
+                    'pill' => 'bg-teal-50 text-teal-700 border-teal-200/70',
+                    'headerBg' => 'bg-teal-50/40',
+                ],
                 'liability' => [
                     'title' => 'Liabilities & Owed',
                     'label' => 'Liability',
@@ -529,16 +675,16 @@ new class extends Component
                 <table class="w-full text-left border-collapse min-w-[780px]">
                     <thead>
                         <tr class="bg-slate-50/70 border-b border-slate-100">
-                            <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Account &amp; Bank</th>
+                            <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Account &amp; Details</th>
                             <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Type</th>
-                            <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Owner</th>
-                            <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-right">Current Balance</th>
+                            <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Holder(s)</th>
+                            <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-right">Balance / Value</th>
                             <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-right">Actions</th>
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-slate-100">
                         @if($grouped)
-                            @foreach(['salary', 'general', 'cash', 'savings', 'investment', 'liability'] as $groupKey)
+                            @foreach(['salary', 'general', 'cash', 'savings', 'investment', 'insurance', 'liability'] as $groupKey)
                                 @php
                                     $groupItems = $groupedAccounts[$groupKey];
                                     $meta = $typeMeta[$groupKey];
@@ -575,23 +721,77 @@ new class extends Component
                                                 ? (strlen($account->account_number) > 4 ? '•••• ' . substr($account->account_number, -4) : $account->account_number)
                                                 : null;
                                             $isLiability = $account->resolved_type === 'liability';
+                                            $isInsurance = $account->resolved_type === 'insurance';
+                                            $accMeta = is_array($account->meta) ? $account->meta : [];
                                             $txUrl = '/transactions?accountFilter=' . $account->id;
                                         @endphp
                                         <tr wire:key="account-row-{{ $account->id }}" class="group hover:bg-slate-50/80 transition-colors">
-                                            <!-- Account & Bank -->
+                                            <!-- Account & Details -->
                                             <td class="px-6 py-4">
                                                 <div class="flex items-center gap-3.5">
                                                     <span class="h-3.5 w-3.5 rounded-full shrink-0 ring-4 ring-slate-100 {{ $meta['dot'] }}"></span>
                                                     <div class="min-w-0">
-                                                        <div class="text-sm font-bold text-slate-900 truncate">{{ $account->name }}</div>
-                                                        <div class="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
-                                                            @if($account->bank_name)
-                                                                <span class="font-medium text-slate-500">{{ $account->bank_name }}</span>
-                                                                <span>&bull;</span>
+                                                        <div class="flex flex-wrap items-center gap-2">
+                                                            <span class="text-sm font-bold text-slate-900 truncate">{{ $account->name }}</span>
+                                                            @if($isInsurance && !$account->countsInNetWorth())
+                                                                <span class="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10px] font-bold uppercase tracking-wide">Not in Net Worth</span>
                                                             @endif
-                                                            @if($maskedNum)
-                                                                <span class="font-mono text-slate-500">{{ $maskedNum }}</span>
-                                                                <span>&bull;</span>
+                                                        </div>
+                                                        <div class="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
+                                                            @if($isInsurance)
+                                                                @if(!empty($accMeta['provider']))
+                                                                    <span class="font-medium text-slate-600">{{ $accMeta['provider'] }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                                @if(!empty($accMeta['policy_number']))
+                                                                    <span class="font-mono text-slate-500">#{{ $accMeta['policy_number'] }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                                @if(!empty($accMeta['sum_assured']))
+                                                                    <span class="font-semibold text-teal-700"
+                                                                        x-text="showBalances ? 'Cover: ₹{{ number_format((float) $accMeta['sum_assured'], 0) }}' : 'Cover: ₹ ••••'"></span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                                @if(!empty($accMeta['renewal_date']))
+                                                                    <span class="text-slate-500">Renews {{ \Carbon\Carbon::parse($accMeta['renewal_date'])->format('d M Y') }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                            @elseif($account->resolved_type === 'investment')
+                                                                @if(!empty($accMeta['provider']))
+                                                                    <span class="font-medium text-slate-500">{{ $accMeta['provider'] }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                                @if(!empty($accMeta['folio_number']))
+                                                                    <span class="font-mono text-slate-500">{{ $accMeta['folio_number'] }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                            @elseif($account->resolved_type === 'liability')
+                                                                @if(!empty($accMeta['lender']) || $account->bank_name)
+                                                                    <span class="font-medium text-slate-500">{{ $accMeta['lender'] ?? $account->bank_name }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                                @if(!empty($accMeta['loan_or_card_number']))
+                                                                    <span class="font-mono text-slate-500">{{ $accMeta['loan_or_card_number'] }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                                @if(!empty($accMeta['interest_rate']))
+                                                                    <span class="text-slate-500">{{ $accMeta['interest_rate'] }}% APR</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                            @elseif($account->resolved_type === 'cash')
+                                                                @if(!empty($accMeta['location']))
+                                                                    <span class="font-medium text-slate-500">{{ $accMeta['location'] }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                            @else
+                                                                @if($account->bank_name)
+                                                                    <span class="font-medium text-slate-500">{{ $account->bank_name }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
+                                                                @if($maskedNum)
+                                                                    <span class="font-mono text-slate-500">{{ $maskedNum }}</span>
+                                                                    <span>&bull;</span>
+                                                                @endif
                                                             @endif
                                                             <a href="{{ $txUrl }}" class="font-semibold text-slate-500 hover:text-indigo-600 hover:underline transition-colors">
                                                                 {{ $account->tx_count }} {{ Str::plural('txn', $account->tx_count) }}
@@ -614,19 +814,34 @@ new class extends Component
                                                 </span>
                                             </td>
 
-                                            <!-- Owner -->
+                                            <!-- Holder(s) -->
                                             <td class="px-6 py-4 whitespace-nowrap">
-                                                <span class="px-2.5 py-1 bg-slate-100 text-slate-600 text-xs font-bold rounded-xl border border-slate-200/70">
-                                                    {{ $account->user ? strtok($account->user->name, ' ') : 'System' }}
-                                                </span>
+                                                @if($account->is_joint)
+                                                    <div class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-xl border border-indigo-200/70">
+                                                        <span class="px-1.5 py-0.2 rounded bg-indigo-600 text-white text-[9px] font-black uppercase tracking-wider">Joint</span>
+                                                        <span>{{ $account->holder_names }}</span>
+                                                    </div>
+                                                @else
+                                                    <span class="px-2.5 py-1 bg-slate-100 text-slate-600 text-xs font-bold rounded-xl border border-slate-200/70">
+                                                        {{ $account->holder_names }}
+                                                    </span>
+                                                @endif
                                             </td>
 
-                                            <!-- Current Balance -->
+                                            <!-- Balance / Value -->
                                             <td class="px-6 py-4 text-right whitespace-nowrap">
-                                                <div class="text-sm font-black tabular-nums {{ $isLiability ? 'text-rose-600' : ($account->balance < 0 ? 'text-rose-600' : 'text-slate-900') }}"
-                                                    x-text="showBalances ? '{{ ($isLiability && $account->balance > 0) || $account->balance < 0 ? '-' : '' }}₹{{ number_format(abs($account->balance), 2) }}' : '₹ ••••'"></div>
-                                                <div class="text-[11px] font-semibold text-slate-400 tabular-nums mt-0.5"
-                                                    x-text="showBalances ? 'Init: ₹{{ number_format($account->initial_balance ?? 0, 2) }}' : 'Init: ₹ ••••'"></div>
+                                                @if($isInsurance && (float) $account->balance == 0 && !empty($accMeta['premium_amount']))
+                                                    <div class="text-sm font-black tabular-nums text-teal-700"
+                                                        x-text="showBalances ? '₹{{ number_format((float) $accMeta['premium_amount'], 0) }}' : '₹ ••••'"></div>
+                                                    <div class="text-[11px] font-semibold text-slate-400 mt-0.5 capitalize">
+                                                        {{ str_replace('_', '-', $accMeta['premium_frequency'] ?? 'yearly') }} premium
+                                                    </div>
+                                                @else
+                                                    <div class="text-sm font-black tabular-nums {{ $isLiability ? 'text-rose-600' : ($account->balance < 0 ? 'text-rose-600' : 'text-slate-900') }}"
+                                                        x-text="showBalances ? '{{ ($isLiability && $account->balance > 0) || $account->balance < 0 ? '-' : '' }}₹{{ number_format(abs($account->balance), 2) }}' : '₹ ••••'"></div>
+                                                    <div class="text-[11px] font-semibold text-slate-400 tabular-nums mt-0.5"
+                                                        x-text="showBalances ? '{{ $isInsurance ? 'Fund Value' : 'Init: ₹' . number_format($account->initial_balance ?? 0, 2) }}' : '{{ $isInsurance ? 'Fund Value' : 'Init: ₹ ••••' }}'"></div>
+                                                @endif
                                             </td>
 
                                             <!-- Actions -->
@@ -641,7 +856,7 @@ new class extends Component
                                                     </a>
                                                     <button type="button" wire:click="shareAccount({{ $account->id }})"
                                                         class="p-2 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-xl transition-all"
-                                                        title="Share bank details">
+                                                        title="Share details">
                                                         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
                                                             <path d="M15 8a3 3 0 10-2.977-2.63l-4.94 2.47a3 3 0 100 4.319l4.94 2.47a3 3 0 10.895-1.789l-4.94-2.47a3.027 3.027 0 000-.74l4.94-2.47C13.456 7.68 14.19 8 15 8z" />
                                                         </svg>
@@ -674,6 +889,8 @@ new class extends Component
                                         ? (strlen($account->account_number) > 4 ? '•••• ' . substr($account->account_number, -4) : $account->account_number)
                                         : null;
                                     $isLiability = $account->resolved_type === 'liability';
+                                    $isInsurance = $account->resolved_type === 'insurance';
+                                    $accMeta = is_array($account->meta) ? $account->meta : [];
                                     $txUrl = '/transactions?accountFilter=' . $account->id;
                                 @endphp
                                 <tr wire:key="account-flat-{{ $account->id }}" class="group hover:bg-slate-50/80 transition-colors">
@@ -681,15 +898,36 @@ new class extends Component
                                         <div class="flex items-center gap-3.5">
                                             <span class="h-3.5 w-3.5 rounded-full shrink-0 ring-4 ring-slate-100 {{ $meta['dot'] }}"></span>
                                             <div class="min-w-0">
-                                                <div class="text-sm font-bold text-slate-900 truncate">{{ $account->name }}</div>
-                                                <div class="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
-                                                    @if($account->bank_name)
-                                                        <span class="font-medium text-slate-500">{{ $account->bank_name }}</span>
-                                                        <span>&bull;</span>
+                                                <div class="flex flex-wrap items-center gap-2">
+                                                    <span class="text-sm font-bold text-slate-900 truncate">{{ $account->name }}</span>
+                                                    @if($isInsurance && !$account->countsInNetWorth())
+                                                        <span class="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10px] font-bold uppercase tracking-wide">Not in Net Worth</span>
                                                     @endif
-                                                    @if($maskedNum)
-                                                        <span class="font-mono text-slate-500">{{ $maskedNum }}</span>
-                                                        <span>&bull;</span>
+                                                </div>
+                                                <div class="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
+                                                    @if($isInsurance)
+                                                        @if(!empty($accMeta['provider']))
+                                                            <span class="font-medium text-slate-600">{{ $accMeta['provider'] }}</span>
+                                                            <span>&bull;</span>
+                                                        @endif
+                                                        @if(!empty($accMeta['policy_number']))
+                                                            <span class="font-mono text-slate-500">#{{ $accMeta['policy_number'] }}</span>
+                                                            <span>&bull;</span>
+                                                        @endif
+                                                        @if(!empty($accMeta['sum_assured']))
+                                                            <span class="font-semibold text-teal-700"
+                                                                x-text="showBalances ? 'Cover: ₹{{ number_format((float) $accMeta['sum_assured'], 0) }}' : 'Cover: ₹ ••••'"></span>
+                                                            <span>&bull;</span>
+                                                        @endif
+                                                    @else
+                                                        @if($account->bank_name)
+                                                            <span class="font-medium text-slate-500">{{ $account->bank_name }}</span>
+                                                            <span>&bull;</span>
+                                                        @endif
+                                                        @if($maskedNum)
+                                                            <span class="font-mono text-slate-500">{{ $maskedNum }}</span>
+                                                            <span>&bull;</span>
+                                                        @endif
                                                     @endif
                                                     <a href="{{ $txUrl }}" class="font-semibold text-slate-500 hover:text-indigo-600 hover:underline transition-colors">
                                                         {{ $account->tx_count }} {{ Str::plural('txn', $account->tx_count) }}
@@ -710,15 +948,30 @@ new class extends Component
                                         </span>
                                     </td>
                                     <td class="px-6 py-4 whitespace-nowrap">
-                                        <span class="px-2.5 py-1 bg-slate-100 text-slate-600 text-xs font-bold rounded-xl border border-slate-200/70">
-                                            {{ $account->user ? strtok($account->user->name, ' ') : 'System' }}
-                                        </span>
+                                        @if($account->is_joint)
+                                            <div class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-indigo-50 text-indigo-700 text-xs font-bold rounded-xl border border-indigo-200/70">
+                                                <span class="px-1.5 py-0.2 rounded bg-indigo-600 text-white text-[9px] font-black uppercase tracking-wider">Joint</span>
+                                                <span>{{ $account->holder_names }}</span>
+                                            </div>
+                                        @else
+                                            <span class="px-2.5 py-1 bg-slate-100 text-slate-600 text-xs font-bold rounded-xl border border-slate-200/70">
+                                                {{ $account->holder_names }}
+                                            </span>
+                                        @endif
                                     </td>
                                     <td class="px-6 py-4 text-right whitespace-nowrap">
-                                        <div class="text-sm font-black tabular-nums {{ $isLiability ? 'text-rose-600' : ($account->balance < 0 ? 'text-rose-600' : 'text-slate-900') }}"
-                                            x-text="showBalances ? '{{ ($isLiability && $account->balance > 0) || $account->balance < 0 ? '-' : '' }}₹{{ number_format(abs($account->balance), 2) }}' : '₹ ••••'"></div>
-                                        <div class="text-[11px] font-semibold text-slate-400 tabular-nums mt-0.5"
-                                            x-text="showBalances ? 'Init: ₹{{ number_format($account->initial_balance ?? 0, 2) }}' : 'Init: ₹ ••••'"></div>
+                                        @if($isInsurance && (float) $account->balance == 0 && !empty($accMeta['premium_amount']))
+                                            <div class="text-sm font-black tabular-nums text-teal-700"
+                                                x-text="showBalances ? '₹{{ number_format((float) $accMeta['premium_amount'], 0) }}' : '₹ ••••'"></div>
+                                            <div class="text-[11px] font-semibold text-slate-400 mt-0.5 capitalize">
+                                                {{ str_replace('_', '-', $accMeta['premium_frequency'] ?? 'yearly') }} premium
+                                            </div>
+                                        @else
+                                            <div class="text-sm font-black tabular-nums {{ $isLiability ? 'text-rose-600' : ($account->balance < 0 ? 'text-rose-600' : 'text-slate-900') }}"
+                                                x-text="showBalances ? '{{ ($isLiability && $account->balance > 0) || $account->balance < 0 ? '-' : '' }}₹{{ number_format(abs($account->balance), 2) }}' : '₹ ••••'"></div>
+                                            <div class="text-[11px] font-semibold text-slate-400 tabular-nums mt-0.5"
+                                                x-text="showBalances ? '{{ $isInsurance ? 'Fund Value' : 'Init: ₹' . number_format($account->initial_balance ?? 0, 2) }}' : '{{ $isInsurance ? 'Fund Value' : 'Init: ₹ ••••' }}'"></div>
+                                        @endif
                                     </td>
                                     <td class="px-6 py-4 text-right whitespace-nowrap">
                                         <div class="inline-flex items-center justify-end gap-1">
@@ -731,7 +984,7 @@ new class extends Component
                                             </a>
                                             <button type="button" wire:click="shareAccount({{ $account->id }})"
                                                 class="p-2 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-xl transition-all"
-                                                title="Share bank details">
+                                                title="Share details">
                                                 <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
                                                     <path d="M15 8a3 3 0 10-2.977-2.63l-4.94 2.47a3 3 0 100 4.319l4.94 2.47a3 3 0 10.895-1.789l-4.94-2.47a3.027 3.027 0 000-.74l4.94-2.47C13.456 7.68 14.19 8 15 8z" />
                                                 </svg>
@@ -825,73 +1078,255 @@ new class extends Component
                 <form wire:submit="save" class="p-8 space-y-5">
                     <div class="grid grid-cols-1 md:grid-cols-3 gap-5">
                         <div class="space-y-1.5 md:col-span-2">
-                            <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Account Name <span class="text-rose-500">*</span></label>
-                            <input type="text" wire:model="name" required placeholder="e.g. HDFC Savings"
+                            <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">
+                                {{ $account_type === 'insurance' ? 'Policy / Plan Name' : 'Account Name' }} <span class="text-rose-500">*</span>
+                            </label>
+                            <input type="text" wire:model="name" required
+                                placeholder="{{ $account_type === 'insurance' ? 'e.g. Star Health Family Floater or LIC Jeevan Anand' : 'e.g. P&S Bank Joint Account' }}"
                                 class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-semibold text-slate-800">
                             @error('name') <span class="text-xs text-rose-500 font-semibold ml-1 block">{{ $message }}</span> @enderror
                         </div>
                         <div class="space-y-1.5">
                             <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Account Type <span class="text-rose-500">*</span></label>
-                            <select wire:model="account_type" required
+                            <select wire:model.live="account_type" required
                                 class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-semibold text-slate-800">
                                 <option value="salary">Salary</option>
                                 <option value="general">General</option>
                                 <option value="cash">Cash / Wallet</option>
                                 <option value="savings">Savings</option>
                                 <option value="investment">Investment</option>
+                                <option value="insurance">Insurance / Policy</option>
                                 <option value="liability">Liability (Owed)</option>
                             </select>
                         </div>
                     </div>
 
-                    <div class="space-y-1.5">
-                        @if($isEdit)
-                            <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Current Balance (₹) <span class="text-rose-500">*</span></label>
-                            <input type="number" step="0.01" wire:model="balance" required
-                                class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-semibold text-slate-900 tabular-nums">
-                            @error('balance') <span class="text-xs text-rose-500 font-semibold ml-1 block">{{ $message }}</span> @enderror
-                        @else
-                            <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Initial Balance (₹) <span class="text-rose-500">*</span></label>
-                            <input type="number" step="0.01" wire:model="initial_balance" required
-                                class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-semibold text-slate-900 tabular-nums">
-                            @error('initial_balance') <span class="text-xs text-rose-500 font-semibold ml-1 block">{{ $message }}</span> @enderror
+                    {{-- Account Holders (Individual / Joint Account) --}}
+                    @if($workspaceUsers->count() > 0)
+                        <div class="bg-slate-50/80 border border-slate-200/80 rounded-2xl p-4 space-y-2.5">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                    <label class="text-xs font-bold text-slate-600 uppercase tracking-wider">
+                                        {{ $account_type === 'insurance' ? 'Covered / Joint Policy Holders' : 'Account Holders (Individual or Joint)' }}
+                                    </label>
+                                    <p class="text-[11px] text-slate-500 mt-0.5">Select multiple family members to make this a Joint Account with shared access.</p>
+                                </div>
+                                @if(count($holder_ids) > 1)
+                                    <span class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase tracking-wider">
+                                        Joint Account ({{ count($holder_ids) }} holders)
+                                    </span>
+                                @else
+                                    <span class="px-2.5 py-1 rounded-lg bg-slate-200/80 text-slate-600 text-[10px] font-bold uppercase tracking-wider">
+                                        Individual
+                                    </span>
+                                @endif
+                            </div>
+                            <div class="flex flex-wrap gap-2 pt-1">
+                                @foreach($workspaceUsers as $member)
+                                    @php $isSelected = in_array((int) $member->id, array_map('intval', $holder_ids), true); @endphp
+                                    <button type="button" wire:click="toggleHolder({{ $member->id }})"
+                                        class="px-3.5 py-2 rounded-xl border text-xs font-bold transition-all flex items-center gap-2 {{ $isSelected ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white text-slate-600 border-slate-200 hover:border-indigo-300 hover:text-indigo-700' }}">
+                                        <span class="h-4 w-4 rounded-md flex items-center justify-center text-[10px] {{ $isSelected ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-400' }}">
+                                            {{ $isSelected ? '✓' : '+' }}
+                                        </span>
+                                        <span>{{ $member->name }}</span>
+                                    </button>
+                                @endforeach
+                            </div>
+                        </div>
+                    @endif
+
+                    {{-- Balance / Fund Value + Insurance Net Worth Option --}}
+                    <div class="space-y-3">
+                        <div class="space-y-1.5">
+                            @if($isEdit)
+                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">
+                                    {{ $account_type === 'insurance' ? 'Current Fund / Surrender Value (₹) — leave 0 for Health/Term' : ($account_type === 'liability' ? 'Current Outstanding (₹)' : 'Current Balance (₹)') }} <span class="text-rose-500">*</span>
+                                </label>
+                                <input type="number" step="0.01" wire:model="balance" required
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-semibold text-slate-900 tabular-nums">
+                                @error('balance') <span class="text-xs text-rose-500 font-semibold ml-1 block">{{ $message }}</span> @enderror
+                            @else
+                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">
+                                    {{ $account_type === 'insurance' ? 'Current Fund / Surrender Value (₹) — leave 0 for Health/Term' : ($account_type === 'liability' ? 'Initial Outstanding (₹)' : 'Initial Balance (₹)') }} <span class="text-rose-500">*</span>
+                                </label>
+                                <input type="number" step="0.01" wire:model="initial_balance" required
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-semibold text-slate-900 tabular-nums">
+                                @error('initial_balance') <span class="text-xs text-rose-500 font-semibold ml-1 block">{{ $message }}</span> @enderror
+                            @endif
+                        </div>
+
+                        @if($account_type === 'insurance')
+                            <label class="flex items-start gap-3 p-3.5 rounded-xl bg-teal-50/70 border border-teal-200/70 cursor-pointer">
+                                <input type="checkbox" wire:model="include_in_net_worth"
+                                    class="mt-0.5 rounded border-teal-300 text-teal-600 focus:ring-teal-500">
+                                <div>
+                                    <span class="text-xs font-bold text-teal-900 block">Include Fund Value in Dashboard Net Worth</span>
+                                    <span class="text-[11px] text-teal-700/90">Keep unchecked for Health / Term policies. Turn ON for LIC / Endowment / ULIP policies that have a withdrawable fund or surrender value.</span>
+                                </div>
+                            </label>
                         @endif
                     </div>
 
+                    {{-- Dynamic Details Section Based on Account Type --}}
                     <div class="border-t border-slate-100 pt-5">
-                        <p class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-4">Bank Details (Optional)</p>
-                        <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+                        @if(in_array($account_type, ['salary', 'general', 'savings'], true))
+                            <p class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-4">Bank Details (Optional)</p>
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Bank Name</label>
+                                    <input type="text" wire:model="bank_name" placeholder="e.g. Punjab & Sind Bank"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Name on Bank Account</label>
+                                    <input type="text" wire:model="account_holder_name" placeholder="e.g. Gaurav & Latika"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Account Number</label>
+                                    <input type="text" wire:model="account_number"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-mono">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">IFSC Code</label>
+                                    <input type="text" wire:model="ifsc_code"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-mono uppercase">
+                                </div>
+                                <div class="space-y-1.5 md:col-span-2">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Branch Address</label>
+                                    <textarea wire:model="branch_address" rows="2" placeholder="Branch address..."
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm resize-none"></textarea>
+                                </div>
+                            </div>
+                        @elseif($account_type === 'insurance')
+                            <p class="text-xs font-bold text-teal-600 uppercase tracking-wider mb-4">Policy Details (Optional)</p>
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Insurer / Provider</label>
+                                    <input type="text" wire:model="meta.provider" placeholder="e.g. Star Health, LIC, HDFC Ergo"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Policy Category</label>
+                                    <select wire:model="meta.policy_type"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm font-semibold text-slate-800">
+                                        <option value="health">Health Insurance</option>
+                                        <option value="life">Life Insurance / LIC</option>
+                                        <option value="term">Term Plan</option>
+                                        <option value="vehicle">Vehicle Insurance</option>
+                                        <option value="other">Other Policy</option>
+                                    </select>
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Policy Number</label>
+                                    <input type="text" wire:model="meta.policy_number" placeholder="e.g. P/161114/01/2026/..."
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm font-mono">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Sum Assured / Coverage (₹)</label>
+                                    <input type="number" step="1" wire:model="meta.sum_assured" placeholder="e.g. 1000000"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm tabular-nums">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Premium Amount (₹)</label>
+                                    <input type="number" step="0.01" wire:model="meta.premium_amount" placeholder="e.g. 18500"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm tabular-nums">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Premium Frequency</label>
+                                    <select wire:model="meta.premium_frequency"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm font-semibold text-slate-800">
+                                        <option value="yearly">Yearly</option>
+                                        <option value="half_yearly">Half-Yearly</option>
+                                        <option value="quarterly">Quarterly</option>
+                                        <option value="monthly">Monthly</option>
+                                        <option value="one_time">One-Time</option>
+                                    </select>
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Next Renewal Date</label>
+                                    <input type="date" wire:model="meta.renewal_date"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Maturity Date (LIC / Term)</label>
+                                    <input type="date" wire:model="meta.maturity_date"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Nominee</label>
+                                    <input type="text" wire:model="meta.nominee" placeholder="Nominee name"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Agent / Helpline Contact</label>
+                                    <input type="text" wire:model="meta.agent_contact" placeholder="Name or phone number"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-teal-500 focus:border-teal-500 transition-all text-sm">
+                                </div>
+                            </div>
+                        @elseif($account_type === 'investment')
+                            <p class="text-xs font-bold text-purple-600 uppercase tracking-wider mb-4">Investment Details (Optional)</p>
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Platform / Provider</label>
+                                    <input type="text" wire:model="meta.provider" placeholder="e.g. Zerodha, Groww, PPF, NPS"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-purple-500 focus:border-purple-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Folio / Demat / PRAN No.</label>
+                                    <input type="text" wire:model="meta.folio_number" placeholder="Folio or account number"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-purple-500 focus:border-purple-500 transition-all text-sm font-mono">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Nominee</label>
+                                    <input type="text" wire:model="meta.nominee" placeholder="Nominee name"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-purple-500 focus:border-purple-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Maturity / Lock-in Date</label>
+                                    <input type="date" wire:model="meta.maturity_date"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-purple-500 focus:border-purple-500 transition-all text-sm">
+                                </div>
+                            </div>
+                        @elseif($account_type === 'liability')
+                            <p class="text-xs font-bold text-rose-600 uppercase tracking-wider mb-4">Loan / Credit Card Details (Optional)</p>
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Lender / Card Issuer</label>
+                                    <input type="text" wire:model="meta.lender" placeholder="e.g. HDFC Bank, SBI Cards"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Loan / Card Number</label>
+                                    <input type="text" wire:model="meta.loan_or_card_number" placeholder="e.g. Ending 4321 or Loan ID"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 transition-all text-sm font-mono">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Interest Rate (%)</label>
+                                    <input type="text" wire:model="meta.interest_rate" placeholder="e.g. 8.75"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 transition-all text-sm">
+                                </div>
+                                <div class="space-y-1.5">
+                                    <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">EMI / Billing Due Day</label>
+                                    <input type="text" wire:model="meta.due_day" placeholder="e.g. 5th of every month"
+                                        class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-rose-500 focus:border-rose-500 transition-all text-sm">
+                                </div>
+                            </div>
+                        @elseif($account_type === 'cash')
+                            <p class="text-xs font-bold text-amber-600 uppercase tracking-wider mb-4">Cash / Wallet Details (Optional)</p>
                             <div class="space-y-1.5">
-                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Bank Name</label>
-                                <input type="text" wire:model="bank_name" placeholder="e.g. HDFC Bank"
-                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm">
+                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Wallet / Storage Location</label>
+                                <input type="text" wire:model="meta.location" placeholder="e.g. Home Safe, Personal Wallet, Cash Envelope"
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all text-sm">
                             </div>
-                            <div class="space-y-1.5">
-                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Account Holder</label>
-                                <input type="text" wire:model="account_holder_name" placeholder="Full name"
-                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm">
-                            </div>
-                            <div class="space-y-1.5">
-                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Account Number</label>
-                                <input type="text" wire:model="account_number"
-                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-mono">
-                            </div>
-                            <div class="space-y-1.5">
-                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">IFSC Code</label>
-                                <input type="text" wire:model="ifsc_code"
-                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm font-mono uppercase">
-                            </div>
-                            <div class="space-y-1.5 md:col-span-2">
-                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Branch Address</label>
-                                <textarea wire:model="branch_address" rows="2" placeholder="Branch address..."
-                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm resize-none"></textarea>
-                            </div>
-                            <div class="space-y-1.5 md:col-span-2">
-                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Remarks</label>
-                                <textarea wire:model="remarks" rows="2" placeholder="Optional notes (e.g. Nominee, auto-debit info, lock-in period, billing date)..."
-                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm resize-none"></textarea>
-                                @error('remarks') <span class="text-xs text-rose-500 font-semibold ml-1 block">{{ $message }}</span> @enderror
-                            </div>
+                        @endif
+
+                        <div class="space-y-1.5 mt-5">
+                            <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Remarks</label>
+                            <textarea wire:model="remarks" rows="2" placeholder="Optional notes (e.g. Hospital cashless card ID, auto-debit info, lock-in period)..."
+                                class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all text-sm resize-none"></textarea>
+                            @error('remarks') <span class="text-xs text-rose-500 font-semibold ml-1 block">{{ $message }}</span> @enderror
                         </div>
                     </div>
 
@@ -961,68 +1396,130 @@ new class extends Component
                 </div>
 
                 <div class="p-7 space-y-5">
-                    <div id="share-card" class="bg-gradient-to-br from-indigo-500 to-purple-600 px-6 pt-6 rounded-2xl text-white shadow-lg space-y-4 relative overflow-hidden" style="padding-bottom: 40px; min-height: 100%;">
-                        <div class="absolute -top-10 -right-10 w-40 h-40 bg-white/10 rounded-full blur-2xl"></div>
-                        <div class="absolute -bottom-10 -left-10 w-40 h-40 bg-white/10 rounded-full blur-2xl"></div>
-                        <div class="flex justify-between items-start relative z-10">
-                            <div>
-                                <p class="text-indigo-100 text-xs font-bold uppercase tracking-widest">Bank Name</p>
-                                <p class="text-xl font-black">{{ $shareAccount->bank_name ?? $shareAccount->name }}</p>
+                    @php
+                        $shareMeta = is_array($shareAccount->meta) ? $shareAccount->meta : [];
+                        $shareIsInsurance = $shareAccount->account_type === 'insurance';
+                    @endphp
+                    @if($shareIsInsurance)
+                        <div id="share-card" class="bg-gradient-to-br from-teal-600 to-emerald-700 px-6 pt-6 rounded-2xl text-white shadow-lg space-y-4 relative overflow-hidden" style="padding-bottom: 40px; min-height: 100%;">
+                            <div class="absolute -top-10 -right-10 w-40 h-40 bg-white/10 rounded-full blur-2xl"></div>
+                            <div class="flex justify-between items-start relative z-10">
+                                <div>
+                                    <p class="text-teal-100 text-xs font-bold uppercase tracking-widest">{{ $shareMeta['provider'] ?? 'Insurance Policy' }}</p>
+                                    <p class="text-xl font-black">{{ $shareAccount->name }}</p>
+                                </div>
+                                <span class="px-2.5 py-1 rounded-lg bg-white/20 text-[10px] font-black uppercase tracking-wider">
+                                    {{ $shareMeta['policy_type'] ?? 'Policy' }}
+                                </span>
                             </div>
-                            <div class="bg-white/20 p-2 rounded-lg backdrop-blur-sm">
-                                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" />
+                            <div class="space-y-3 pt-2 relative z-10">
+                                <div>
+                                    <p class="text-teal-100 text-[10px] font-bold uppercase tracking-widest">Insured / Policy Holders</p>
+                                    <p class="font-bold">{{ $shareAccount->holder_names }}</p>
+                                </div>
+                                <div class="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <p class="text-teal-100 text-[10px] font-bold uppercase tracking-widest">Policy Number</p>
+                                        <p class="font-mono font-bold tracking-wider">{{ $shareMeta['policy_number'] ?? 'N/A' }}</p>
+                                    </div>
+                                    <div>
+                                        <p class="text-teal-100 text-[10px] font-bold uppercase tracking-widest">Sum Assured</p>
+                                        <p class="font-bold">{{ !empty($shareMeta['sum_assured']) ? '₹' . number_format((float) $shareMeta['sum_assured'], 0) : 'N/A' }}</p>
+                                    </div>
+                                </div>
+                                <div class="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <p class="text-teal-100 text-[10px] font-bold uppercase tracking-widest">Renewal Date</p>
+                                        <p class="text-sm font-semibold">{{ !empty($shareMeta['renewal_date']) ? \Carbon\Carbon::parse($shareMeta['renewal_date'])->format('d M Y') : 'N/A' }}</p>
+                                    </div>
+                                    <div>
+                                        <p class="text-teal-100 text-[10px] font-bold uppercase tracking-widest">Nominee</p>
+                                        <p class="text-sm font-semibold">{{ $shareMeta['nominee'] ?? 'N/A' }}</p>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="flex flex-col gap-3">
+                            <button type="button"
+                                @click="
+                                    const text = `Policy: {{ $shareAccount->name }}\nInsurer: {{ $shareMeta['provider'] ?? 'N/A' }}\nPolicy No: {{ $shareMeta['policy_number'] ?? 'N/A' }}\nHolders: {{ $shareAccount->holder_names }}\nSum Assured: {{ !empty($shareMeta['sum_assured']) ? '₹' . number_format((float) $shareMeta['sum_assured'], 0) : 'N/A' }}\nRenewal: {{ $shareMeta['renewal_date'] ?? 'N/A' }}`;
+                                    navigator.clipboard.writeText(text);
+                                    copying = true;
+                                    setTimeout(() => copying = false, 2000);
+                                "
+                                class="w-full py-3.5 rounded-2xl font-bold flex items-center justify-center gap-2.5 transition-all border-2 border-dashed border-teal-200 text-teal-700 hover:bg-teal-50 text-sm">
+                                <span x-text="copying ? 'Copied to Clipboard!' : 'Copy Policy Details'"></span>
+                            </button>
+                            <button type="button" onclick="downloadCard()"
+                                class="w-full py-3.5 bg-teal-600 text-white rounded-2xl font-bold flex items-center justify-center gap-2.5 hover:bg-teal-700 transition-all shadow-lg shadow-teal-100 text-sm">
+                                Save as Image
+                            </button>
+                        </div>
+                    @else
+                        <div id="share-card" class="bg-gradient-to-br from-indigo-500 to-purple-600 px-6 pt-6 rounded-2xl text-white shadow-lg space-y-4 relative overflow-hidden" style="padding-bottom: 40px; min-height: 100%;">
+                            <div class="absolute -top-10 -right-10 w-40 h-40 bg-white/10 rounded-full blur-2xl"></div>
+                            <div class="absolute -bottom-10 -left-10 w-40 h-40 bg-white/10 rounded-full blur-2xl"></div>
+                            <div class="flex justify-between items-start relative z-10">
+                                <div>
+                                    <p class="text-indigo-100 text-xs font-bold uppercase tracking-widest">Bank Name</p>
+                                    <p class="text-xl font-black">{{ $shareAccount->bank_name ?? $shareAccount->name }}</p>
+                                </div>
+                                <div class="bg-white/20 p-2 rounded-lg backdrop-blur-sm">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" />
+                                    </svg>
+                                </div>
+                            </div>
+                            <div class="space-y-3 pt-2 relative z-10">
+                                <div>
+                                    <p class="text-indigo-100 text-[10px] font-bold uppercase tracking-widest">Account Holder{{ $shareAccount->is_joint ? 's (Joint)' : '' }}</p>
+                                    <p class="font-bold">{{ $shareAccount->account_holder_name ?: $shareAccount->holder_names }}</p>
+                                </div>
+                                <div class="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <p class="text-indigo-100 text-[10px] font-bold uppercase tracking-widest">Account Number</p>
+                                        <p class="font-mono font-bold tracking-wider">{{ $shareAccount->account_number ?? 'N/A' }}</p>
+                                    </div>
+                                    <div>
+                                        <p class="text-indigo-100 text-[10px] font-bold uppercase tracking-widest">IFSC Code</p>
+                                        <p class="font-mono font-bold tracking-wider">{{ $shareAccount->ifsc_code ?? 'N/A' }}</p>
+                                    </div>
+                                </div>
+                                <div>
+                                    <p class="text-indigo-100 text-[10px] font-bold uppercase tracking-widest">Branch</p>
+                                    <p class="text-sm font-medium whitespace-nowrap overflow-hidden text-ellipsis block">{{ $shareAccount->branch_address ?? 'N/A' }}</p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="flex flex-col gap-3">
+                            <button type="button"
+                                @click="
+                                    const text = `Bank: {{ $shareAccount->bank_name }}\nHolder: {{ $shareAccount->account_holder_name ?: $shareAccount->holder_names }}\nA/C: {{ $shareAccount->account_number }}\nIFSC: {{ $shareAccount->ifsc_code }}`;
+                                    navigator.clipboard.writeText(text);
+                                    copying = true;
+                                    setTimeout(() => copying = false, 2000);
+                                "
+                                class="w-full py-3.5 rounded-2xl font-bold flex items-center justify-center gap-2.5 transition-all border-2 border-dashed border-indigo-200 text-indigo-600 hover:bg-indigo-50 text-sm">
+                                <svg x-show="!copying" xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3" />
                                 </svg>
-                            </div>
-                        </div>
-                        <div class="space-y-3 pt-2 relative z-10">
-                            <div>
-                                <p class="text-indigo-100 text-[10px] font-bold uppercase tracking-widest">Account Holder</p>
-                                <p class="font-bold">{{ $shareAccount->account_holder_name ?? 'N/A' }}</p>
-                            </div>
-                            <div class="grid grid-cols-2 gap-4">
-                                <div>
-                                    <p class="text-indigo-100 text-[10px] font-bold uppercase tracking-widest">Account Number</p>
-                                    <p class="font-mono font-bold tracking-wider">{{ $shareAccount->account_number ?? 'N/A' }}</p>
-                                </div>
-                                <div>
-                                    <p class="text-indigo-100 text-[10px] font-bold uppercase tracking-widest">IFSC Code</p>
-                                    <p class="font-mono font-bold tracking-wider">{{ $shareAccount->ifsc_code ?? 'N/A' }}</p>
-                                </div>
-                            </div>
-                            <div>
-                                <p class="text-indigo-100 text-[10px] font-bold uppercase tracking-widest">Branch</p>
-                                <p class="text-sm font-medium whitespace-nowrap overflow-hidden text-ellipsis block">{{ $shareAccount->branch_address ?? 'N/A' }}</p>
-                            </div>
-                        </div>
-                    </div>
+                                <svg x-show="copying" xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-emerald-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="display: none;">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+                                </svg>
+                                <span x-text="copying ? 'Copied to Clipboard!' : 'Copy Text Details'"></span>
+                            </button>
 
-                    <div class="flex flex-col gap-3">
-                        <button type="button"
-                            @click="
-                                const text = `Bank: {{ $shareAccount->bank_name }}\nHolder: {{ $shareAccount->account_holder_name }}\nA/C: {{ $shareAccount->account_number }}\nIFSC: {{ $shareAccount->ifsc_code }}`;
-                                navigator.clipboard.writeText(text);
-                                copying = true;
-                                setTimeout(() => copying = false, 2000);
-                            "
-                            class="w-full py-3.5 rounded-2xl font-bold flex items-center justify-center gap-2.5 transition-all border-2 border-dashed border-indigo-200 text-indigo-600 hover:bg-indigo-50 text-sm">
-                            <svg x-show="!copying" xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3" />
-                            </svg>
-                            <svg x-show="copying" xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-emerald-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="display: none;">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
-                            </svg>
-                            <span x-text="copying ? 'Copied to Clipboard!' : 'Copy Text Details'"></span>
-                        </button>
-
-                        <button type="button" onclick="downloadCard()"
-                            class="w-full py-3.5 bg-indigo-600 text-white rounded-2xl font-bold flex items-center justify-center gap-2.5 hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100 text-sm">
-                            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                            </svg>
-                            Save as Image
-                        </button>
-                    </div>
+                            <button type="button" onclick="downloadCard()"
+                                class="w-full py-3.5 bg-indigo-600 text-white rounded-2xl font-bold flex items-center justify-center gap-2.5 hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-100 text-sm">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                                </svg>
+                                Save as Image
+                            </button>
+                        </div>
+                    @endif
                 </div>
             </div>
         </div>

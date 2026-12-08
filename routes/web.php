@@ -37,7 +37,15 @@ Route::middleware(['auth'])->group(function () {
 
         $canViewAllTransactions = auth()->user()->canViewAllTransactions();
         if (!$canViewAllTransactions) {
-            $query->where('user_id', auth()->id());
+            $accessibleAccountIds = App\Models\Account::accessibleBy(auth()->id())->pluck('id')->all();
+            $query->where(function ($q) use ($accessibleAccountIds) {
+                $q->where('user_id', auth()->id());
+                if (!empty($accessibleAccountIds)) {
+                    $q->orWhereIn('account_id', $accessibleAccountIds)
+                        ->orWhereIn('from_account_id', $accessibleAccountIds)
+                        ->orWhereIn('to_account_id', $accessibleAccountIds);
+                }
+            });
         } elseif ($request->user) {
             $query->where('user_id', $request->user);
         }

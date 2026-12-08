@@ -81,6 +81,11 @@ class User extends Authenticatable
         return $this->hasMany(Account::class);
     }
 
+    public function jointAccounts()
+    {
+        return $this->belongsToMany(Account::class, 'account_user')->withTimestamps();
+    }
+
     public function tags()
     {
         return $this->hasMany(Tag::class);

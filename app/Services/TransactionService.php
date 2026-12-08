@@ -425,12 +425,23 @@ class TransactionService
                     ->orWhere('tag', 'like', '%' . $search . '%');
             });
         }
-        // Admins or roles granted 'view_all_transactions' can view all workspace (unid-scoped) transactions
+        // Admins or roles granted 'view_all_transactions' can view all workspace (unid-scoped) transactions;
+        // regular members see their own transactions plus transactions on any Joint Accounts they hold.
         $authUser = auth()->user();
         $canViewAllTransactions = $authUser ? $authUser->canViewAllTransactions() : false;
 
         if (!$canViewAllTransactions) {
-            $query->where('user_id', $authUser ? $authUser->id : $userId);
+            $effectiveUserId = (int) ($authUser ? $authUser->id : $userId);
+            $accessibleAccountIds = Account::accessibleBy($effectiveUserId)->pluck('id')->all();
+
+            $query->where(function ($q) use ($effectiveUserId, $accessibleAccountIds) {
+                $q->where('user_id', $effectiveUserId);
+                if (!empty($accessibleAccountIds)) {
+                    $q->orWhereIn('account_id', $accessibleAccountIds)
+                        ->orWhereIn('from_account_id', $accessibleAccountIds)
+                        ->orWhereIn('to_account_id', $accessibleAccountIds);
+                }
+            });
         } elseif (!empty($filters['user_id'])) {
             $query->where('user_id', $filters['user_id']);
         }

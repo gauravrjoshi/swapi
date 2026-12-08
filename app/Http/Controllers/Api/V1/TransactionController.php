@@ -92,7 +92,7 @@ class TransactionController extends Controller
             $fromAccount = Account::find($validated['from_account_id']);
             $toAccount = Account::find($validated['to_account_id']);
 
-            if ($fromAccount->user_id != $user->id && $toAccount->user_id !== $user->id) {
+            if (!$fromAccount->isOwnedBy($user) && !$toAccount->isOwnedBy($user)) {
                 throw ValidationException::withMessages(['from_account_id' => 'You must own at least one of the accounts in a transfer.']);
             }
             $validated['account_id'] = null;
@@ -101,8 +101,8 @@ class TransactionController extends Controller
                 throw ValidationException::withMessages(['account_id' => 'The account is required.']);
             }
             $account = Account::find($validated['account_id']);
-            if ($account->user_id != $user->id) {
-                throw ValidationException::withMessages(['account_id' => 'You can only add transactions to your own accounts.']);
+            if (!$account->isOwnedBy($user)) {
+                throw ValidationException::withMessages(['account_id' => 'You can only add transactions to your own or joint accounts.']);
             }
             $validated['from_account_id'] = null;
             $validated['to_account_id'] = null;
@@ -130,20 +130,28 @@ class TransactionController extends Controller
      */
     public function show(Request $request, Transaction $transaction)
     {
-        if ((int) $transaction->user_id !== (int) $request->user()->id && !$request->user()->canViewAllTransactions()) {
+        if (
+            (int) $transaction->user_id !== (int) $request->user()->id
+            && !$transaction->canBeManagedBy($request->user())
+            && !$request->user()->canViewAllTransactions()
+        ) {
             abort(403);
         }
         return response()->json($transaction);
     }
 
     /**
-     * Stream the receipt attachment — accessible by the owner or users permitted to view all workspace transactions.
+     * Stream the receipt attachment — accessible by the owner, joint account co-holders, or users permitted to view all workspace transactions.
      */
     public function receipt(Request $request, $id)
     {
         $transaction = Transaction::findOrFail($id);
 
-        if ((int) $transaction->user_id !== (int) $request->user()->id && !$request->user()->canViewAllTransactions()) {
+        if (
+            (int) $transaction->user_id !== (int) $request->user()->id
+            && !$transaction->canBeManagedBy($request->user())
+            && !$request->user()->canViewAllTransactions()
+        ) {
             abort(403);
         }
 
@@ -168,7 +176,7 @@ class TransactionController extends Controller
      */
     public function update(Request $request, Transaction $transaction, TransactionService $transactionService)
     {
-        if ((int) $transaction->user_id !== (int) $request->user()->id) {
+        if ((int) $transaction->user_id !== (int) $request->user()->id && !$transaction->canBeManagedBy($request->user())) {
             return response()->json(['message' => 'You do not have permission to update this transaction'], 403);
         }
 
@@ -207,7 +215,7 @@ class TransactionController extends Controller
                 $fromAccount = Account::find($validated['from_account_id']);
                 $toAccount = Account::find($validated['to_account_id']);
 
-                if ($fromAccount->user_id != $user->id && $toAccount->user_id !== $user->id) {
+                if (!$fromAccount->isOwnedBy($user) && !$toAccount->isOwnedBy($user)) {
                     throw ValidationException::withMessages(['from_account_id' => 'You must own at least one of the accounts in a transfer.']);
                 }
                 $validated['account_id'] = null;
@@ -216,8 +224,8 @@ class TransactionController extends Controller
                     throw ValidationException::withMessages(['account_id' => 'The account is required.']);
                 }
                 $account = Account::find($validated['account_id']);
-                if ($account->user_id != $user->id) {
-                    throw ValidationException::withMessages(['account_id' => 'You can only add transactions to your own accounts.']);
+                if (!$account->isOwnedBy($user)) {
+                    throw ValidationException::withMessages(['account_id' => 'You can only add transactions to your own or joint accounts.']);
                 }
                 $validated['from_account_id'] = null;
                 $validated['to_account_id'] = null;

@@ -104,10 +104,14 @@ class DashboardService
 
         $totalSavings = (float) $accounts->where('account_type', 'savings')->sum('balance');
         $totalInvestment = (float) $accounts->where('account_type', 'investment')->sum('balance');
+        $totalInsurance = (float) $accounts->where('account_type', 'insurance')->sum('balance');
 
-        // Total assets = all non-liability accounts (salary, general, cash, savings, investment)
+        // Total assets = non-liability accounts that count toward net worth
+        // (Insurance / Policy accounts are excluded by default unless opted in)
         $totalLiabilities = (float) $accounts->where('account_type', 'liability')->sum('balance');
-        $totalAssets = (float) $accounts->where('account_type', '!=', 'liability')->sum('balance');
+        $totalAssets = (float) $accounts
+            ->filter(fn ($acc) => $acc->account_type !== 'liability' && $acc->countsInNetWorth())
+            ->sum('balance');
         $netWorth = $totalAssets - $totalLiabilities;
 
         return [
@@ -119,6 +123,7 @@ class DashboardService
             'totalCash' => $totalCash,
             'totalSavings' => $totalSavings,
             'totalInvestment' => $totalInvestment,
+            'totalInsurance' => $totalInsurance,
             'totalAssets' => $totalAssets,
             'totalLiabilities' => $totalLiabilities,
             'netWorth' => $netWorth,

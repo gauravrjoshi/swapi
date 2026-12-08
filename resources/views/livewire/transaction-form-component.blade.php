@@ -137,7 +137,7 @@ new class extends Component {
         $this->entries[] = [
             'type' => 'debit',
             'amount' => '',
-            'account_id' => Account::where('user_id', Auth::id())->first()?->id ?? '',
+            'account_id' => Account::accessibleBy(Auth::id())->first()?->id ?? '',
             'from_account_id' => '',
             'to_account_id' => '',
             'description' => '',
@@ -193,9 +193,9 @@ new class extends Component {
                     $this->addError("entries.{$index}.to_account_id", 'The destination account is required.');
                     return;
                 }
-                $fromAccount = Account::find($entry['from_account_id']);
-                $toAccount = Account::find($entry['to_account_id']);
-                if ($fromAccount->user_id != Auth::id() && $toAccount->user_id !== Auth::id()) {
+                $fromAccount = Account::with('holders')->find($entry['from_account_id']);
+                $toAccount = Account::with('holders')->find($entry['to_account_id']);
+                if (!$fromAccount->isOwnedBy(Auth::id()) && !$toAccount->isOwnedBy(Auth::id())) {
                     $this->addError("entries.{$index}.from_account_id", 'You must own at least one of the accounts in a transfer.');
                     return;
                 }
@@ -204,9 +204,9 @@ new class extends Component {
                     $this->addError("entries.{$index}.account_id", 'The account is required.');
                     return;
                 }
-                $account = Account::find($entry['account_id']);
-                if ($account->user_id != Auth::id()) {
-                    $this->addError("entries.{$index}.account_id", 'You can only add transactions to your own accounts.');
+                $account = Account::with('holders')->find($entry['account_id']);
+                if (!$account->isOwnedBy(Auth::id())) {
+                    $this->addError("entries.{$index}.account_id", 'You can only add transactions to your own or joint accounts.');
                     return;
                 }
             }
@@ -271,8 +271,7 @@ new class extends Component {
     public function with(\App\Services\TagService $tagService)
     {
         return [
-            // 'accounts' => Account::where('user_id', Auth::id())->orderBy('name')->get(),
-            'accounts' => Account::orderBy('name')->get(),
+            'accounts' => Account::with(['user', 'holders'])->orderBy('name')->get(),
             'tags' => $tagService->getTags(Auth::id(), $this->tagSearch),
         ];
     }
@@ -560,7 +559,7 @@ new class extends Component {
                                             class="w-full h-[52px] pl-4 pr-10 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all font-bold text-slate-900 text-sm shadow-xs appearance-none outline-none">
                                             <option value="">Choose source</option>
                                             @foreach($accounts as $account)
-                                                <option value="{{ $account->id }}">{{ $account->name }}
+                                                <option value="{{ $account->id }}">{{ $account->name }}{{ $account->is_joint ? ' [Joint]' : '' }}
                                                     (₹{{ number_format($account->balance, 2) }})</option>
                                             @endforeach
                                         </select>
@@ -591,7 +590,7 @@ new class extends Component {
                                             class="w-full h-[52px] pl-4 pr-10 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all font-bold text-slate-900 text-sm shadow-xs appearance-none outline-none">
                                             <option value="">Choose destination</option>
                                             @foreach($accounts as $account)
-                                                <option value="{{ $account->id }}">{{ $account->name }}
+                                                <option value="{{ $account->id }}">{{ $account->name }}{{ $account->is_joint ? ' [Joint]' : '' }}
                                                     (₹{{ number_format($account->balance, 2) }})</option>
                                             @endforeach
                                         </select>
@@ -622,7 +621,7 @@ new class extends Component {
                                             class="w-full h-[52px] pl-4 pr-10 bg-white border border-slate-200 rounded-2xl focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 transition-all font-bold text-slate-900 text-sm shadow-xs appearance-none outline-none">
                                             <option value="">Select an account</option>
                                             @foreach($accounts as $account)
-                                                <option value="{{ $account->id }}">{{ $account->name }}
+                                                <option value="{{ $account->id }}">{{ $account->name }}{{ $account->is_joint ? ' [Joint]' : '' }}
                                                     (₹{{ number_format($account->balance, 2) }})</option>
                                             @endforeach
                                         </select>
