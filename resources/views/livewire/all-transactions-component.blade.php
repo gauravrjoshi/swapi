@@ -981,7 +981,7 @@ new class extends Component {
                             <input type="checkbox" wire:model.live="selectAll"
                                 class="rounded border-slate-200 text-indigo-600 focus:ring-4 focus:ring-indigo-50 focus:border-indigo-500 h-4 w-4 transition-all cursor-pointer">
                         </th>
-                        <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Date</th>
+                        <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Date &amp; Time</th>
                         <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">
                             Description</th>
                         <th class="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Category
@@ -1011,9 +1011,23 @@ new class extends Component {
                                 @endif
                             </td>
                             <td class="px-6 py-5 whitespace-nowrap">
+                                @php
+                                    $formattedTime = null;
+                                    if (!empty($tx->time)) {
+                                        try {
+                                            $formattedTime = \Carbon\Carbon::parse($tx->time)->format('h:i A');
+                                        } catch (\Throwable $e) {
+                                            $formattedTime = $tx->time;
+                                        }
+                                    }
+                                @endphp
                                 <p class="text-sm font-bold text-slate-900">{{ $tx->date->format('d M, Y') }}</p>
-                                <p class="text-[10px] text-slate-400 font-medium uppercase mt-0.5">
-                                    {{ $tx->user?->name ?? 'System' }}
+                                <p class="text-[10px] text-slate-400 font-medium uppercase mt-0.5 flex items-center gap-1.5">
+                                    @if($formattedTime)
+                                        <span class="font-bold text-slate-500">{{ $formattedTime }}</span>
+                                        <span>&bull;</span>
+                                    @endif
+                                    <span>{{ $tx->user?->name ?? 'System' }}</span>
                                 </p>
                             </td>
                             <td class="px-6 py-5">
