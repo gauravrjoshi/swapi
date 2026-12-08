@@ -545,26 +545,42 @@ class TransactionService
         }
 
         if (!empty($filters['type'])) {
-            if ($filters['type'] === 'transfer') {
-                $query->where(function ($q) {
-                    $q->where('type', 'transfer')
-                        ->orWhere(function ($lq) {
-                            $lq->whereNotNull('from_account_id')
-                                ->whereNotNull('to_account_id');
-                        })
-                        ->orWhere('ref_no', 'like', 'trf_%');
+            $types = is_array($filters['type'])
+                ? array_values(array_filter(array_map('trim', $filters['type'])))
+                : array_values(array_filter(array_map('trim', explode(',', (string) $filters['type']))));
+
+            if (!empty($types)) {
+                $query->where(function ($outer) use ($types) {
+                    foreach ($types as $t) {
+                        if ($t === 'transfer') {
+                            $outer->orWhere(function ($q) {
+                                $q->where('type', 'transfer')
+                                    ->orWhere(function ($lq) {
+                                        $lq->whereNotNull('from_account_id')
+                                            ->whereNotNull('to_account_id');
+                                    })
+                                    ->orWhere('ref_no', 'like', 'trf_%');
+                            });
+                        } else {
+                            $outer->orWhere('type', $t);
+                        }
+                    }
                 });
-            } else {
-                $query->where('type', $filters['type']);
             }
         }
 
         if (!empty($filters['account_id'])) {
-            $query->where(function ($q) use ($filters) {
-                $q->where('account_id', $filters['account_id'])
-                    ->orWhere('from_account_id', $filters['account_id'])
-                    ->orWhere('to_account_id', $filters['account_id']);
-            });
+            $accountIds = is_array($filters['account_id'])
+                ? array_values(array_filter(array_map('intval', $filters['account_id'])))
+                : array_values(array_filter(array_map('intval', explode(',', (string) $filters['account_id']))));
+
+            if (!empty($accountIds)) {
+                $query->where(function ($q) use ($accountIds) {
+                    $q->whereIn('account_id', $accountIds)
+                        ->orWhereIn('from_account_id', $accountIds)
+                        ->orWhereIn('to_account_id', $accountIds);
+                });
+            }
         }
 
         if (!empty($filters['from_date'])) {
@@ -576,11 +592,23 @@ class TransactionService
         }
 
         if (!empty($filters['tag_id'])) {
-            $tagId = $filters['tag_id'];
-            if (is_numeric($tagId)) {
-                $query->where('tag_id', $tagId);
-            } else {
-                $query->where('tag', $tagId);
+            $rawTags = is_array($filters['tag_id'])
+                ? $filters['tag_id']
+                : explode('||', (string) $filters['tag_id']);
+            $tags = array_values(array_filter(array_map(fn ($v) => trim((string) $v), $rawTags), fn ($v) => $v !== ''));
+
+            if (!empty($tags)) {
+                $numericTagIds = array_values(array_filter($tags, fn ($v) => is_numeric($v)));
+                $tagNames = array_values(array_filter($tags, fn ($v) => !is_numeric($v)));
+
+                $query->where(function ($q) use ($numericTagIds, $tagNames) {
+                    if (!empty($numericTagIds)) {
+                        $q->orWhereIn('tag_id', array_map('intval', $numericTagIds));
+                    }
+                    if (!empty($tagNames)) {
+                        $q->orWhereIn('tag', $tagNames);
+                    }
+                });
             }
         }
 

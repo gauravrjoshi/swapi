@@ -162,6 +162,82 @@ new class extends Component {
         $this->resetSelection();
     }
 
+    public function toggleTypeFilter(string $type): void
+    {
+        $current = $this->parseCsv($this->typeFilter);
+        if (in_array($type, $current, true)) {
+            $current = array_values(array_diff($current, [$type]));
+        } else {
+            $current[] = $type;
+        }
+        $this->typeFilter = implode(',', $current);
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    public function clearTypeFilter(): void
+    {
+        $this->typeFilter = '';
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    public function toggleAccountFilter(string $accountId): void
+    {
+        $current = $this->parseCsv($this->accountFilter);
+        if (in_array($accountId, $current, true)) {
+            $current = array_values(array_diff($current, [$accountId]));
+        } else {
+            $current[] = $accountId;
+        }
+        $this->accountFilter = implode(',', $current);
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    public function clearAccountFilter(): void
+    {
+        $this->accountFilter = '';
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    public function toggleTagFilter(string $tagName): void
+    {
+        $current = $this->parseTagList($this->tagFilter);
+        if (in_array($tagName, $current, true)) {
+            $current = array_values(array_diff($current, [$tagName]));
+        } else {
+            $current[] = $tagName;
+        }
+        $this->tagFilter = implode('||', $current);
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    public function clearTagFilter(): void
+    {
+        $this->tagFilter = '';
+        $this->resetPage();
+        $this->resetSelection();
+    }
+
+    protected function parseCsv($value): array
+    {
+        if (is_array($value)) {
+            return array_values(array_unique(array_filter(array_map('trim', $value), fn ($v) => $v !== '')));
+        }
+        return array_values(array_unique(array_filter(array_map('trim', explode(',', (string) $value)), fn ($v) => $v !== '')));
+    }
+
+    protected function parseTagList($value): array
+    {
+        if (is_array($value)) {
+            return array_values(array_unique(array_filter(array_map('trim', $value), fn ($v) => $v !== '')));
+        }
+        return array_values(array_unique(array_filter(array_map('trim', explode('||', (string) $value)), fn ($v) => $v !== '')));
+    }
+
     public function resetFilters()
     {
         $this->reset(['fromDate', 'toDate', 'typeFilter', 'userFilter', 'accountFilter', 'search', 'tagFilter']);
@@ -380,6 +456,9 @@ new class extends Component {
             'accounts' => \App\Models\Account::with(['user', 'holders'])->orderBy('name')->get(),
             'tags' => app(App\Services\TagService::class)->getTags(auth()->id()),
             'recurringNames' => $recurringNames,
+            'selectedTypes' => $this->parseCsv($this->typeFilter),
+            'selectedAccountIds' => $this->parseCsv($this->accountFilter),
+            'selectedTags' => $this->parseTagList($this->tagFilter),
         ];
     }
 };
@@ -404,7 +483,7 @@ new class extends Component {
             }
         @endphp
         <div class="flex flex-wrap gap-3">
-            <a href="{{ route('transactions.download', ['search' => $search, 'type' => $typeFilter, 'user' => $canViewAllTransactions ? $userFilter : null, 'account' => $accountFilter, 'from' => $fromDate, 'to' => $toDate]) }}"
+            <a href="{{ route('transactions.download', ['search' => $search, 'type' => $typeFilter, 'user' => $canViewAllTransactions ? $userFilter : null, 'account' => $accountFilter, 'tag' => $tagFilter, 'from' => $fromDate, 'to' => $toDate]) }}"
                 class="bg-white border border-slate-200 text-slate-600 px-5 py-3 rounded-2xl font-bold hover:bg-slate-50 transition-all flex items-center gap-2 shadow-sm">
                 <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24"
                     stroke="currentColor">
@@ -415,7 +494,7 @@ new class extends Component {
             </a>
             @if($targetLogDate && $targetLogDateLabel)
                 <button type="button"
-                    @click="showNewEntryModal = true; $dispatch('new-transaction', { date: '{{ $targetLogDate }}', accountId: '{{ $accountFilter }}' })"
+                    @click="showNewEntryModal = true; $dispatch('new-transaction', { date: '{{ $targetLogDate }}', accountId: '{{ count($selectedAccountIds) === 1 ? $selectedAccountIds[0] : '' }}' })"
                     class="bg-[#ed760e] hover:bg-[#d8690d] text-white px-5 py-3 rounded-2xl font-bold transition-all shadow-lg shadow-orange-100 flex items-center gap-2 cursor-pointer">
                     <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"
@@ -603,13 +682,83 @@ new class extends Component {
                     </div>
                 </div>
 
-                <select wire:model.live="typeFilter"
-                    class="bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm font-bold focus:ring-4 focus:ring-indigo-50 transition-all outline-none">
-                    <option value="">All Types</option>
-                    <option value="credit">Income (Credit)</option>
-                    <option value="debit">Expense (Debit)</option>
-                    <option value="transfer">Transfer</option>
-                </select>
+                @php
+                    $typeOptions = [
+                        ['value' => 'credit', 'label' => 'Income (Credit)', 'dot' => 'bg-emerald-500'],
+                        ['value' => 'debit', 'label' => 'Expense (Debit)', 'dot' => 'bg-rose-500'],
+                        ['value' => 'transfer', 'label' => 'Transfer', 'dot' => 'bg-indigo-500'],
+                    ];
+                    $typeLabelMap = ['credit' => 'Income (Credit)', 'debit' => 'Expense (Debit)', 'transfer' => 'Transfer'];
+                    $typeTriggerLabel = empty($selectedTypes)
+                        ? 'All Types'
+                        : (count($selectedTypes) === 1 ? ($typeLabelMap[$selectedTypes[0]] ?? ucfirst($selectedTypes[0])) : count($selectedTypes) . ' Types');
+
+                    $accountOptions = $accounts->map(fn ($a) => [
+                        'id' => (string) $a->id,
+                        'name' => (string) $a->name,
+                        'bank' => (string) ($a->bank_name ?? ($a->meta['provider'] ?? '')),
+                        'type' => (string) ($a->account_type ?? 'general'),
+                        'is_joint' => (bool) $a->is_joint,
+                    ])->values();
+
+                    $categoryOptions = $tags->map(fn ($t) => [
+                        'name' => (string) $t->name,
+                        'color' => (string) ($t->color ?? '#6366f1'),
+                    ])->values();
+
+                    $selectedAccountObjs = $accounts->filter(fn ($a) => in_array((string) $a->id, $selectedAccountIds, true))->values();
+                    $accountTriggerLabel = $selectedAccountObjs->isEmpty()
+                        ? 'All Accounts'
+                        : ($selectedAccountObjs->count() === 1 ? $selectedAccountObjs->first()->name : $selectedAccountObjs->count() . ' Accounts');
+
+                    $selectedCategoryObj = count($selectedTags) === 1 ? $tags->firstWhere('name', $selectedTags[0]) : null;
+                    $categoryTriggerLabel = empty($selectedTags)
+                        ? 'All Category'
+                        : (count($selectedTags) === 1 ? $selectedTags[0] : count($selectedTags) . ' Categories');
+                @endphp
+
+                <!-- Multi-Select Transaction Type Dropdown -->
+                <div class="relative"
+                    x-data="{ open: false }"
+                    @click.away="open = false"
+                    @keydown.escape.window="open = false">
+                    <button type="button" @click="open = !open"
+                        class="bg-white border {{ !empty($selectedTypes) ? 'border-indigo-300 ring-2 ring-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-800' }} rounded-2xl px-4 py-3 text-sm font-bold hover:border-slate-300 transition-all outline-none flex items-center justify-between gap-2.5 min-w-[155px] cursor-pointer">
+                        <span class="truncate">{{ $typeTriggerLabel }}</span>
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 shrink-0 transition-transform" :class="{ 'rotate-180': open }" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                        </svg>
+                    </button>
+
+                    <div x-show="open" x-transition
+                        style="display: none;"
+                        class="absolute left-0 sm:right-0 sm:left-auto mt-2 w-56 bg-white rounded-2xl shadow-xl border border-slate-200 z-50 overflow-hidden">
+                        <div class="px-3.5 py-2.5 border-b border-slate-100 bg-slate-50/60 flex items-center justify-between">
+                            <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest">Select Types</span>
+                            @if(!empty($selectedTypes))
+                                <button type="button" wire:click="clearTypeFilter" class="text-[11px] font-bold text-rose-500 hover:text-rose-700 cursor-pointer">Clear</button>
+                            @endif
+                        </div>
+                        <div class="p-1.5 space-y-0.5">
+                            @foreach($typeOptions as $opt)
+                                @php $isChecked = in_array($opt['value'], $selectedTypes, true); @endphp
+                                <button type="button" wire:click="toggleTypeFilter('{{ $opt['value'] }}')"
+                                    class="w-full px-3 py-2 rounded-xl text-left text-xs font-bold flex items-center justify-between gap-2 transition-colors cursor-pointer {{ $isChecked ? 'bg-indigo-50 text-indigo-700' : 'text-slate-700 hover:bg-slate-50' }}">
+                                    <span class="flex items-center gap-2.5">
+                                        <span class="h-4 w-4 rounded border flex items-center justify-center text-[10px] {{ $isChecked ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-slate-300 bg-white' }}">
+                                            @if($isChecked) ✓ @endif
+                                        </span>
+                                        <span class="h-2 w-2 rounded-full {{ $opt['dot'] }}"></span>
+                                        <span>{{ $opt['label'] }}</span>
+                                    </span>
+                                </button>
+                            @endforeach
+                        </div>
+                        <div class="px-3 py-2 border-t border-slate-100 bg-slate-50/40 flex justify-end">
+                            <button type="button" @click="open = false" class="px-3 py-1 bg-slate-900 text-white rounded-lg text-[11px] font-bold cursor-pointer">Done</button>
+                        </div>
+                    </div>
+                </div>
 
                 @if($canViewAllTransactions)
                     <select wire:model.live="userFilter"
@@ -621,52 +770,35 @@ new class extends Component {
                     </select>
                 @endif
 
-                @php
-                    $accountOptions = $accounts->map(fn ($a) => [
-                        'id' => (string) $a->id,
-                        'name' => (string) $a->name,
-                        'bank' => (string) ($a->bank_name ?? ''),
-                        'type' => (string) ($a->account_type ?? 'general'),
-                    ])->values();
-
-                    $categoryOptions = $tags->map(fn ($t) => [
-                        'name' => (string) $t->name,
-                        'color' => (string) ($t->color ?? '#6366f1'),
-                    ])->values();
-
-                    $selectedAccountObj = $accountFilter ? $accounts->firstWhere('id', $accountFilter) : null;
-                    $selectedCategoryObj = $tagFilter ? $tags->firstWhere('name', $tagFilter) : null;
-                @endphp
-
-                <!-- Searchable All Accounts Dropdown -->
+                <!-- Multi-Select Searchable Accounts Dropdown -->
                 <div class="relative"
                     x-data="{
                         open: false,
                         query: '',
                         items: {{ \Illuminate\Support\Js::from($accountOptions) }},
+                        get selectedIds() {
+                            return String($wire.accountFilter || '').split(',').map(s => s.trim()).filter(Boolean);
+                        },
+                        isSelected(id) {
+                            return this.selectedIds.includes(String(id));
+                        },
                         get filtered() {
                             const q = this.query.trim().toLowerCase();
                             if (!q) return this.items;
                             return this.items.filter(i =>
                                 i.name.toLowerCase().includes(q) ||
                                 i.bank.toLowerCase().includes(q) ||
-                                i.type.toLowerCase().includes(q)
+                                i.type.toLowerCase().includes(q) ||
+                                (i.is_joint && 'joint'.includes(q))
                             );
-                        },
-                        select(val) {
-                            this.open = false;
-                            this.query = '';
-                            $wire.set('accountFilter', val);
                         }
                     }"
                     @click.away="open = false"
                     @keydown.escape.window="open = false">
                     <button type="button"
                         @click="open = !open; if (open) $nextTick(() => $refs.accSearch.focus())"
-                        class="bg-white border {{ $accountFilter ? 'border-indigo-300 ring-2 ring-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-800' }} rounded-2xl px-4 py-3 text-sm font-bold hover:border-slate-300 transition-all outline-none flex items-center justify-between gap-2.5 min-w-[175px]">
-                        <span class="truncate max-w-[150px]">
-                            {{ $selectedAccountObj ? $selectedAccountObj->name : 'All Accounts' }}
-                        </span>
+                        class="bg-white border {{ !empty($selectedAccountIds) ? 'border-indigo-300 ring-2 ring-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-800' }} rounded-2xl px-4 py-3 text-sm font-bold hover:border-slate-300 transition-all outline-none flex items-center justify-between gap-2.5 min-w-[175px] cursor-pointer">
+                        <span class="truncate max-w-[155px]">{{ $accountTriggerLabel }}</span>
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 shrink-0 transition-transform" :class="{ 'rotate-180': open }" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
                         </svg>
@@ -680,75 +812,76 @@ new class extends Component {
                         x-transition:leave-start="opacity-100 scale-100"
                         x-transition:leave-end="opacity-0 scale-95"
                         style="display: none;"
-                        class="absolute left-0 sm:right-0 sm:left-auto mt-2 w-64 bg-white rounded-2xl shadow-xl border border-slate-200 z-50 overflow-hidden">
-                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/60">
+                        class="absolute left-0 sm:right-0 sm:left-auto mt-2 w-72 bg-white rounded-2xl shadow-xl border border-slate-200 z-50 overflow-hidden">
+                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/60 space-y-2">
+                            <div class="flex items-center justify-between px-1">
+                                <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest">Select Accounts (Multi)</span>
+                                @if(!empty($selectedAccountIds))
+                                    <button type="button" wire:click="clearAccountFilter" class="text-[11px] font-bold text-rose-500 hover:text-rose-700 cursor-pointer">Clear ({{ count($selectedAccountIds) }})</button>
+                                @endif
+                            </div>
                             <div class="relative">
                                 <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
                                 </svg>
                                 <input x-ref="accSearch" type="text" x-model="query"
-                                    @keydown.enter.prevent="if (filtered.length > 0) select(filtered[0].id)"
+                                    @keydown.enter.prevent="if (filtered.length > 0) $wire.toggleAccountFilter(filtered[0].id)"
                                     placeholder="Search accounts..."
                                     class="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 outline-none">
                             </div>
                         </div>
-                        <div class="max-h-60 overflow-y-auto py-1.5">
-                            <button type="button" @click="select('')"
-                                class="w-full px-3.5 py-2 text-left text-xs font-bold flex items-center justify-between transition-colors {{ !$accountFilter ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-50' }}">
-                                <span>All Accounts</span>
-                                @if(!$accountFilter)
-                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-indigo-600" viewBox="0 0 20 20" fill="currentColor">
-                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
-                                    </svg>
-                                @endif
-                            </button>
+                        <div class="max-h-60 overflow-y-auto py-1.5 px-1.5 space-y-0.5">
                             <template x-for="acc in filtered" :key="acc.id">
-                                <button type="button" @click="select(acc.id)"
-                                    class="w-full px-3.5 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors hover:bg-slate-50"
-                                    :class="acc.id === String($wire.accountFilter || '') ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700 font-semibold'">
-                                    <div class="min-w-0">
-                                        <div class="truncate" x-text="acc.name"></div>
+                                <button type="button" @click="$wire.toggleAccountFilter(acc.id)"
+                                    class="w-full px-3 py-2 rounded-xl text-left text-xs flex items-center gap-2.5 transition-colors cursor-pointer"
+                                    :class="isSelected(acc.id) ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700 font-semibold hover:bg-slate-50'">
+                                    <span class="h-4 w-4 rounded border flex items-center justify-center text-[10px] shrink-0"
+                                        :class="isSelected(acc.id) ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-slate-300 bg-white'"
+                                        x-text="isSelected(acc.id) ? '✓' : ''"></span>
+                                    <div class="min-w-0 flex-1">
+                                        <div class="truncate" x-text="acc.name + (acc.is_joint ? ' [Joint]' : '')"></div>
                                         <div class="text-[10px] text-slate-400 uppercase tracking-wider truncate" x-text="acc.bank ? acc.bank + ' · ' + acc.type : acc.type"></div>
                                     </div>
-                                    <svg x-show="acc.id === String($wire.accountFilter || '')" xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-indigo-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
-                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
-                                    </svg>
                                 </button>
                             </template>
                             <div x-show="filtered.length === 0" class="px-3.5 py-4 text-center text-xs text-slate-400 font-medium">
                                 No matching accounts
                             </div>
                         </div>
+                        <div class="px-3 py-2 border-t border-slate-100 bg-slate-50/40 flex justify-end">
+                            <button type="button" @click="open = false" class="px-3 py-1 bg-slate-900 text-white rounded-lg text-[11px] font-bold cursor-pointer">Done</button>
+                        </div>
                     </div>
                 </div>
 
-                <!-- Searchable All Category Dropdown -->
+                <!-- Multi-Select Searchable Category Dropdown -->
                 <div class="relative"
                     x-data="{
                         open: false,
                         query: '',
                         items: {{ \Illuminate\Support\Js::from($categoryOptions) }},
+                        get selectedTags() {
+                            return String($wire.tagFilter || '').split('||').map(s => s.trim()).filter(Boolean);
+                        },
+                        isSelected(name) {
+                            return this.selectedTags.includes(String(name));
+                        },
                         get filtered() {
                             const q = this.query.trim().toLowerCase();
                             if (!q) return this.items;
                             return this.items.filter(i => i.name.toLowerCase().includes(q));
-                        },
-                        select(val) {
-                            this.open = false;
-                            this.query = '';
-                            $wire.set('tagFilter', val);
                         }
                     }"
                     @click.away="open = false"
                     @keydown.escape.window="open = false">
                     <button type="button"
                         @click="open = !open; if (open) $nextTick(() => $refs.catSearch.focus())"
-                        class="bg-white border {{ $tagFilter ? 'border-indigo-300 ring-2 ring-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-800' }} rounded-2xl px-4 py-3 text-sm font-bold hover:border-slate-300 transition-all outline-none flex items-center justify-between gap-2.5 min-w-[175px]">
-                        <span class="flex items-center gap-2 truncate max-w-[150px]">
+                        class="bg-white border {{ !empty($selectedTags) ? 'border-indigo-300 ring-2 ring-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-800' }} rounded-2xl px-4 py-3 text-sm font-bold hover:border-slate-300 transition-all outline-none flex items-center justify-between gap-2.5 min-w-[175px] cursor-pointer">
+                        <span class="flex items-center gap-2 truncate max-w-[155px]">
                             @if($selectedCategoryObj)
                                 <span class="h-2.5 w-2.5 rounded-full shrink-0" style="background-color: {{ $selectedCategoryObj->color ?? '#6366f1' }}"></span>
                             @endif
-                            <span class="truncate">{{ $tagFilter ?: 'All Category' }}</span>
+                            <span class="truncate">{{ $categoryTriggerLabel }}</span>
                         </span>
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 shrink-0 transition-transform" :class="{ 'rotate-180': open }" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
@@ -763,56 +896,81 @@ new class extends Component {
                         x-transition:leave-start="opacity-100 scale-100"
                         x-transition:leave-end="opacity-0 scale-95"
                         style="display: none;"
-                        class="absolute left-0 sm:right-0 sm:left-auto mt-2 w-64 bg-white rounded-2xl shadow-xl border border-slate-200 z-50 overflow-hidden">
-                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/60">
+                        class="absolute left-0 sm:right-0 sm:left-auto mt-2 w-72 bg-white rounded-2xl shadow-xl border border-slate-200 z-50 overflow-hidden">
+                        <div class="p-2.5 border-b border-slate-100 bg-slate-50/60 space-y-2">
+                            <div class="flex items-center justify-between px-1">
+                                <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest">Select Categories (Multi)</span>
+                                @if(!empty($selectedTags))
+                                    <button type="button" wire:click="clearTagFilter" class="text-[11px] font-bold text-rose-500 hover:text-rose-700 cursor-pointer">Clear ({{ count($selectedTags) }})</button>
+                                @endif
+                            </div>
                             <div class="relative">
                                 <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
                                 </svg>
                                 <input x-ref="catSearch" type="text" x-model="query"
-                                    @keydown.enter.prevent="if (filtered.length > 0) select(filtered[0].name)"
+                                    @keydown.enter.prevent="if (filtered.length > 0) $wire.toggleTagFilter(filtered[0].name)"
                                     placeholder="Search category..."
                                     class="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 outline-none">
                             </div>
                         </div>
-                        <div class="max-h-60 overflow-y-auto py-1.5">
-                            <button type="button" @click="select('')"
-                                class="w-full px-3.5 py-2 text-left text-xs font-bold flex items-center justify-between transition-colors {{ !$tagFilter ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-50' }}">
-                                <span>All Category</span>
-                                @if(!$tagFilter)
-                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-indigo-600" viewBox="0 0 20 20" fill="currentColor">
-                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
-                                    </svg>
-                                @endif
-                            </button>
+                        <div class="max-h-60 overflow-y-auto py-1.5 px-1.5 space-y-0.5">
                             <template x-for="cat in filtered" :key="cat.name">
-                                <button type="button" @click="select(cat.name)"
-                                    class="w-full px-3.5 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors hover:bg-slate-50"
-                                    :class="cat.name === String($wire.tagFilter || '') ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700 font-semibold'">
-                                    <span class="flex items-center gap-2 min-w-0">
-                                        <span class="h-2.5 w-2.5 rounded-full shrink-0" :style="'background-color: ' + cat.color"></span>
-                                        <span class="truncate" x-text="cat.name"></span>
-                                    </span>
-                                    <svg x-show="cat.name === String($wire.tagFilter || '')" xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-indigo-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
-                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
-                                    </svg>
+                                <button type="button" @click="$wire.toggleTagFilter(cat.name)"
+                                    class="w-full px-3 py-2 rounded-xl text-left text-xs flex items-center gap-2.5 transition-colors cursor-pointer"
+                                    :class="isSelected(cat.name) ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700 font-semibold hover:bg-slate-50'">
+                                    <span class="h-4 w-4 rounded border flex items-center justify-center text-[10px] shrink-0"
+                                        :class="isSelected(cat.name) ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-slate-300 bg-white'"
+                                        x-text="isSelected(cat.name) ? '✓' : ''"></span>
+                                    <span class="h-2.5 w-2.5 rounded-full shrink-0" :style="'background-color: ' + cat.color"></span>
+                                    <span class="truncate" x-text="cat.name"></span>
                                 </button>
                             </template>
                             <div x-show="filtered.length === 0" class="px-3.5 py-4 text-center text-xs text-slate-400 font-medium">
                                 No matching categories
                             </div>
                         </div>
+                        <div class="px-3 py-2 border-t border-slate-100 bg-slate-50/40 flex justify-end">
+                            <button type="button" @click="open = false" class="px-3 py-1 bg-slate-900 text-white rounded-lg text-[11px] font-bold cursor-pointer">Done</button>
+                        </div>
                     </div>
                 </div>
 
                 @if($fromDate || $toDate || $typeFilter || $userFilter || $accountFilter || $search || $tagFilter)
                     <button wire:click="resetFilters"
-                        class="px-4 py-3 bg-slate-100 text-slate-500 rounded-2xl font-bold hover:bg-slate-200 transition-all text-xs uppercase tracking-widest">
+                        class="px-4 py-3 bg-slate-100 text-slate-500 rounded-2xl font-bold hover:bg-slate-200 transition-all text-xs uppercase tracking-widest cursor-pointer">
                         Reset
                     </button>
                 @endif
             </div>
         </div>
+
+        @if(count($selectedTypes) > 1 || count($selectedAccountIds) > 1 || count($selectedTags) > 1)
+            <div class="px-6 py-3 border-b border-slate-100 bg-indigo-50/30 flex flex-wrap items-center gap-2">
+                <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest mr-1">Active Filters:</span>
+                @foreach($selectedTypes as $st)
+                    <button type="button" wire:click="toggleTypeFilter('{{ $st }}')"
+                        class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-700 text-xs font-bold hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 transition-colors cursor-pointer">
+                        <span>{{ $typeLabelMap[$st] ?? ucfirst($st) }}</span>
+                        <span class="text-slate-400">&times;</span>
+                    </button>
+                @endforeach
+                @foreach($selectedAccountObjs as $sAcc)
+                    <button type="button" wire:click="toggleAccountFilter('{{ $sAcc->id }}')"
+                        class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-sky-200 text-sky-700 text-xs font-bold hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 transition-colors cursor-pointer">
+                        <span>{{ $sAcc->name }}</span>
+                        <span class="text-slate-400">&times;</span>
+                    </button>
+                @endforeach
+                @foreach($selectedTags as $sTag)
+                    <button type="button" wire:click="toggleTagFilter('{{ addslashes($sTag) }}')"
+                        class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-purple-200 text-purple-700 text-xs font-bold hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 transition-colors cursor-pointer">
+                        <span>{{ $sTag }}</span>
+                        <span class="text-slate-400">&times;</span>
+                    </button>
+                @endforeach
+            </div>
+        @endif
 
 
         <div class="overflow-x-auto">
@@ -1030,7 +1188,7 @@ new class extends Component {
                                         found</p>
                                     @if($targetLogDate && $targetLogDateLabel)
                                         <button type="button"
-                                            @click="showNewEntryModal = true; $dispatch('new-transaction', { date: '{{ $targetLogDate }}', accountId: '{{ $accountFilter }}' })"
+                                            @click="showNewEntryModal = true; $dispatch('new-transaction', { date: '{{ $targetLogDate }}', accountId: '{{ count($selectedAccountIds) === 1 ? $selectedAccountIds[0] : '' }}' })"
                                             class="mt-4 px-5 py-2.5 bg-[#ed760e] hover:bg-[#d8690d] text-white rounded-2xl font-bold text-xs shadow-md shadow-orange-100 transition-all inline-flex items-center gap-2 cursor-pointer">
                                             <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
                                                 <path fill-rule="evenodd"

@@ -295,6 +295,35 @@ new class extends Component
         $this->grouped = !$this->grouped;
     }
 
+    public function toggleTypeFilter(string $type): void
+    {
+        if ($type === 'all') {
+            $this->typeFilter = 'all';
+            return;
+        }
+
+        $selected = $this->selectedAccountTypes();
+        if (in_array($type, $selected, true)) {
+            $selected = array_values(array_diff($selected, [$type]));
+        } else {
+            $selected[] = $type;
+        }
+
+        $this->typeFilter = empty($selected) ? 'all' : implode(',', $selected);
+    }
+
+    protected function selectedAccountTypes(): array
+    {
+        if ($this->typeFilter === 'all' || trim($this->typeFilter) === '') {
+            return [];
+        }
+
+        return array_values(array_unique(array_filter(
+            array_map('trim', explode(',', $this->typeFilter)),
+            fn ($t) => in_array($t, Account::TYPES, true)
+        )));
+    }
+
     public function resetFilters()
     {
         $this->search = '';
@@ -378,9 +407,10 @@ new class extends Component
         $totalAssets = $totalLiquid + $totalWealth + $includedInsuranceTotal;
         $netWorth = $totalAssets - $typeTotals['liability'];
 
+        $selectedTypes = $this->selectedAccountTypes();
         $searchTerm = mb_strtolower(trim($this->search));
-        $filtered = $allAccounts->filter(function ($acc) use ($searchTerm) {
-            if ($this->typeFilter !== 'all' && $acc->resolved_type !== $this->typeFilter) {
+        $filtered = $allAccounts->filter(function ($acc) use ($searchTerm, $selectedTypes) {
+            if (!empty($selectedTypes) && !in_array($acc->resolved_type, $selectedTypes, true)) {
                 return false;
             }
 
@@ -446,6 +476,7 @@ new class extends Component
             'deletingAccount' => $deletingAccount,
             'shareAccount' => $shareAccount,
             'workspaceUsers' => $workspaceUsers,
+            'selectedTypes' => $selectedTypes,
         ];
     }
 };
@@ -577,10 +608,18 @@ new class extends Component
                         ];
                     @endphp
                     @foreach($filterOptions as $key => $opt)
-                        <button type="button" wire:click="$set('typeFilter', '{{ $key }}')"
-                            class="px-3.5 py-2 rounded-xl text-xs font-bold border transition-all whitespace-nowrap flex items-center gap-1.5 {{ $typeFilter === $key ? $opt['active'] . ' shadow-sm' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900' }}">
+                        @php
+                            $isPillActive = $key === 'all'
+                                ? empty($selectedTypes)
+                                : in_array($key, $selectedTypes, true);
+                        @endphp
+                        <button type="button" wire:click="toggleTypeFilter('{{ $key }}')"
+                            class="px-3.5 py-2 rounded-xl text-xs font-bold border transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer {{ $isPillActive ? $opt['active'] . ' shadow-sm' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900' }}">
+                            @if($key !== 'all' && $isPillActive)
+                                <span class="text-[10px] font-black">✓</span>
+                            @endif
                             <span>{{ $opt['label'] }}</span>
-                            <span class="px-1.5 py-0.5 rounded-md text-[10px] font-black {{ $typeFilter === $key ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500' }}">
+                            <span class="px-1.5 py-0.5 rounded-md text-[10px] font-black {{ $isPillActive ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500' }}">
                                 {{ $opt['count'] }}
                             </span>
                         </button>

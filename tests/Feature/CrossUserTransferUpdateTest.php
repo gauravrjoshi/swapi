@@ -343,4 +343,75 @@ class CrossUserTransferUpdateTest extends TestCase
             ->assertSee('For Rent')
             ->assertSee('IDFC (Salary Account) &rarr; P&amp;S', false);
     }
+
+    public function test_multi_select_filters_work_for_types_accounts_categories_and_account_types()
+    {
+        $user = User::factory()->create(['name' => 'Gaurav', 'unid' => 'ws-multi']);
+
+        $idfc = Account::create(['name' => 'IDFC Salary', 'balance' => 50000, 'user_id' => $user->id, 'account_type' => 'salary']);
+        $hdfc = Account::create(['name' => 'HDFC General', 'balance' => 20000, 'user_id' => $user->id, 'account_type' => 'general']);
+        $sbi = Account::create(['name' => 'SBI Savings', 'balance' => 80000, 'user_id' => $user->id, 'account_type' => 'savings']);
+
+        Transaction::create([
+            'user_id' => $user->id, 'account_id' => $idfc->id, 'account' => $idfc->name,
+            'type' => 'credit', 'amount' => 50000, 'date' => '2026-12-01', 'time' => '09:00:00',
+            'description' => 'Monthly Salary', 'transaction_details' => 'Monthly Salary', 'tag' => 'Salary',
+        ]);
+        Transaction::create([
+            'user_id' => $user->id, 'account_id' => $hdfc->id, 'account' => $hdfc->name,
+            'type' => 'debit', 'amount' => 1200, 'date' => '2026-12-02', 'time' => '10:00:00',
+            'description' => 'Grocery Run', 'transaction_details' => 'Grocery Run', 'tag' => 'Grocery',
+        ]);
+        Transaction::create([
+            'user_id' => $user->id, 'account_id' => $sbi->id, 'account' => $sbi->name,
+            'type' => 'debit', 'amount' => 500, 'date' => '2026-12-03', 'time' => '11:00:00',
+            'description' => 'Cafe Coffee', 'transaction_details' => 'Cafe Coffee', 'tag' => 'Food & Drinks',
+        ]);
+        Transaction::create([
+            'user_id' => $user->id, 'account_id' => $idfc->id, 'from_account_id' => $idfc->id, 'to_account_id' => $sbi->id,
+            'account' => $idfc->name, 'type' => 'transfer', 'amount' => 10000, 'date' => '2026-12-04', 'time' => '12:00:00',
+            'description' => 'Move to Savings', 'transaction_details' => 'Move to Savings', 'tag' => 'Transfer',
+        ]);
+
+        $this->actingAs($user);
+
+        // Multi-select Transaction Types (credit + transfer -> excludes plain debits)
+        Volt::test('all-transactions-component')
+            ->call('toggleTypeFilter', 'credit')
+            ->call('toggleTypeFilter', 'transfer')
+            ->assertSee('2 Types')
+            ->assertSee('Monthly Salary')
+            ->assertSee('Move to Savings')
+            ->assertDontSee('Grocery Run')
+            ->assertDontSee('Cafe Coffee');
+
+        // Multi-select Accounts (HDFC + SBI -> excludes IDFC-only credit)
+        Volt::test('all-transactions-component')
+            ->call('toggleAccountFilter', (string) $hdfc->id)
+            ->call('toggleAccountFilter', (string) $sbi->id)
+            ->assertSee('2 Accounts')
+            ->assertSee('Grocery Run')
+            ->assertSee('Cafe Coffee')
+            ->assertSee('Move to Savings')
+            ->assertDontSee('Monthly Salary');
+
+        // Multi-select Categories (Grocery + Transfer)
+        Volt::test('all-transactions-component')
+            ->call('toggleTagFilter', 'Grocery')
+            ->call('toggleTagFilter', 'Transfer')
+            ->assertSee('2 Categories')
+            ->assertSee('Grocery Run')
+            ->assertSee('Move to Savings')
+            ->assertDontSee('Monthly Salary')
+            ->assertDontSee('Cafe Coffee');
+
+        // Multi-select Account Types on /accounts (salary + savings -> excludes general)
+        Volt::test('account-management-component')
+            ->call('toggleTypeFilter', 'salary')
+            ->call('toggleTypeFilter', 'savings')
+            ->assertSee('IDFC Salary')
+            ->assertSee('SBI Savings')
+            ->assertDontSee('HDFC General')
+            ->assertSee('Showing 2 of 3 accounts');
+    }
 }

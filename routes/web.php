@@ -32,17 +32,24 @@ Route::middleware(['auth'])->group(function () {
         }
 
         if ($request->type) {
-            if ($request->type === 'transfer') {
-                $query->where(function ($q) {
-                    $q->where('type', 'transfer')
-                        ->orWhere(function ($lq) {
-                            $lq->whereNotNull('from_account_id')
-                                ->whereNotNull('to_account_id');
-                        })
-                        ->orWhere('ref_no', 'like', 'trf_%');
+            $types = array_values(array_filter(array_map('trim', explode(',', (string) $request->type))));
+            if (!empty($types)) {
+                $query->where(function ($outer) use ($types) {
+                    foreach ($types as $t) {
+                        if ($t === 'transfer') {
+                            $outer->orWhere(function ($q) {
+                                $q->where('type', 'transfer')
+                                    ->orWhere(function ($lq) {
+                                        $lq->whereNotNull('from_account_id')
+                                            ->whereNotNull('to_account_id');
+                                    })
+                                    ->orWhere('ref_no', 'like', 'trf_%');
+                            });
+                        } else {
+                            $outer->orWhere('type', $t);
+                        }
+                    }
                 });
-            } else {
-                $query->where('type', $request->type);
             }
         }
 
@@ -62,11 +69,21 @@ Route::middleware(['auth'])->group(function () {
         }
 
         if ($request->account) {
-            $query->where(function ($q) use ($request) {
-                $q->where('account_id', $request->account)
-                    ->orWhere('from_account_id', $request->account)
-                    ->orWhere('to_account_id', $request->account);
-            });
+            $accountIds = array_values(array_filter(array_map('intval', explode(',', (string) $request->account))));
+            if (!empty($accountIds)) {
+                $query->where(function ($q) use ($accountIds) {
+                    $q->whereIn('account_id', $accountIds)
+                        ->orWhereIn('from_account_id', $accountIds)
+                        ->orWhereIn('to_account_id', $accountIds);
+                });
+            }
+        }
+
+        if ($request->tag) {
+            $tags = array_values(array_filter(array_map('trim', explode('||', (string) $request->tag))));
+            if (!empty($tags)) {
+                $query->whereIn('tag', $tags);
+            }
         }
 
         if ($request->from) {
