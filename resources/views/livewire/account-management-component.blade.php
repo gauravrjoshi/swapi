@@ -20,6 +20,8 @@ new class extends Component
     public string $typeFilter = 'all'; // all | salary | general | savings | cash | investment | liability | insurance
     public string $sortBy = 'name_asc'; // name_asc | balance_desc | balance_asc
     public bool $grouped = true;
+    #[Url]
+    public string $viewMode = 'grid'; // grid | table
 
     // Modal state
     public bool $showModal = false;
@@ -445,6 +447,13 @@ new class extends Component
         $this->grouped = !$this->grouped;
     }
 
+    public function setViewMode(string $mode): void
+    {
+        if (in_array($mode, ['grid', 'table'], true)) {
+            $this->viewMode = $mode;
+        }
+    }
+
     public function toggleTypeFilter(string $type): void
     {
         if ($type === 'all') {
@@ -809,9 +818,29 @@ new class extends Component
                 </select>
 
                 <button type="button" wire:click="toggleGrouped"
-                    class="px-3.5 py-2 rounded-xl border text-xs font-bold transition-all whitespace-nowrap {{ $grouped ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50' }}">
-                    {{ $grouped ? 'Grouped by Type' : 'Flat Table' }}
+                    class="px-3.5 py-2 rounded-xl border text-xs font-bold transition-all whitespace-nowrap cursor-pointer {{ $grouped ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50' }}">
+                    {{ $grouped ? 'Grouped by Type' : ($viewMode === 'grid' ? 'All Together' : 'Flat Table') }}
                 </button>
+
+                <!-- Grid / Table View Switcher -->
+                <div class="inline-flex items-center p-1 bg-slate-100 rounded-xl border border-slate-200/70">
+                    <button type="button" wire:click="setViewMode('grid')"
+                        class="px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer {{ $viewMode === 'grid' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800' }}"
+                        title="Card Grid View">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" />
+                        </svg>
+                        <span>Grid</span>
+                    </button>
+                    <button type="button" wire:click="setViewMode('table')"
+                        class="px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer {{ $viewMode === 'table' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-500 hover:text-slate-800' }}"
+                        title="Table View">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
+                        </svg>
+                        <span>Table</span>
+                    </button>
+                </div>
 
                 @if($search !== '' || $typeFilter !== 'all' || $sortBy !== 'name_asc')
                     <button type="button" wire:click="resetFilters"
@@ -832,6 +861,7 @@ new class extends Component
                     'text' => 'text-indigo-700',
                     'pill' => 'bg-indigo-50 text-indigo-700 border-indigo-200/70',
                     'headerBg' => 'bg-indigo-50/40',
+                    'borderTop' => 'border-t-indigo-500',
                 ],
                 'general' => [
                     'title' => 'General & Operating Accounts',
@@ -840,6 +870,7 @@ new class extends Component
                     'text' => 'text-sky-700',
                     'pill' => 'bg-sky-50 text-sky-700 border-sky-200/70',
                     'headerBg' => 'bg-sky-50/40',
+                    'borderTop' => 'border-t-sky-500',
                 ],
                 'cash' => [
                     'title' => 'Cash & Wallets',
@@ -848,6 +879,7 @@ new class extends Component
                     'text' => 'text-amber-700',
                     'pill' => 'bg-amber-50 text-amber-700 border-amber-200/70',
                     'headerBg' => 'bg-amber-50/40',
+                    'borderTop' => 'border-t-amber-500',
                 ],
                 'savings' => [
                     'title' => 'Savings & Reserve Accounts',
@@ -856,6 +888,7 @@ new class extends Component
                     'text' => 'text-emerald-700',
                     'pill' => 'bg-emerald-50 text-emerald-700 border-emerald-200/70',
                     'headerBg' => 'bg-emerald-50/40',
+                    'borderTop' => 'border-t-emerald-500',
                 ],
                 'investment' => [
                     'title' => 'Investment Accounts',
@@ -864,6 +897,7 @@ new class extends Component
                     'text' => 'text-purple-700',
                     'pill' => 'bg-purple-50 text-purple-700 border-purple-200/70',
                     'headerBg' => 'bg-purple-50/40',
+                    'borderTop' => 'border-t-purple-500',
                 ],
                 'insurance' => [
                     'title' => 'Insurance & Policies',
@@ -872,6 +906,7 @@ new class extends Component
                     'text' => 'text-teal-700',
                     'pill' => 'bg-teal-50 text-teal-700 border-teal-200/70',
                     'headerBg' => 'bg-teal-50/40',
+                    'borderTop' => 'border-t-teal-500',
                 ],
                 'liability' => [
                     'title' => 'Liabilities & Owed',
@@ -880,11 +915,69 @@ new class extends Component
                     'text' => 'text-rose-700',
                     'pill' => 'bg-rose-50 text-rose-600 border-rose-200/70',
                     'headerBg' => 'bg-rose-50/40',
+                    'borderTop' => 'border-t-rose-500',
                 ],
             ];
         @endphp
 
         @if($accounts->isNotEmpty())
+            @if($viewMode === 'grid')
+                <div class="p-5 bg-slate-50/40 space-y-6">
+                    @if($grouped)
+                        @foreach(['salary', 'general', 'cash', 'savings', 'investment', 'insurance', 'liability'] as $groupKey)
+                            @php
+                                $groupItems = $groupedAccounts[$groupKey];
+                                $meta = $typeMeta[$groupKey];
+                                $groupSubtotal = (float) $groupItems->sum('balance');
+                            @endphp
+                            @if($groupItems->isNotEmpty())
+                                <section wire:key="grid-group-{{ $groupKey }}" class="space-y-3">
+                                    <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl border border-slate-200/60 {{ $meta['headerBg'] }}">
+                                        <div class="flex items-center gap-2">
+                                            <span class="h-2.5 w-2.5 rounded-full {{ $meta['dot'] }}"></span>
+                                            <span class="text-xs font-black uppercase tracking-wider {{ $meta['text'] }}">{{ $meta['title'] }}</span>
+                                            <span class="px-2 py-0.5 rounded-md text-[10px] font-black bg-white/90 text-slate-600 border border-slate-200/60">
+                                                {{ $groupItems->count() }}
+                                            </span>
+                                        </div>
+                                        <div class="flex items-center gap-4">
+                                            <div class="whitespace-nowrap">
+                                                <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1">Subtotal:</span>
+                                                <span class="text-xs font-black tabular-nums {{ $meta['text'] }}"
+                                                    x-text="showBalances ? '{{ ($groupKey === 'liability' && $groupSubtotal > 0) || $groupSubtotal < 0 ? '-' : '' }}₹{{ number_format(abs($groupSubtotal), 2) }}' : '₹ ••••'"></span>
+                                            </div>
+                                            <button type="button" wire:click="openCreate('{{ $groupKey }}')"
+                                                class="text-[11px] font-bold {{ $meta['text'] }} hover:underline cursor-pointer">
+                                                + Add {{ $meta['label'] }}
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                                        @foreach($groupItems as $account)
+                                            @include('livewire.partials.account-card', [
+                                                'account' => $account,
+                                                'meta' => $meta,
+                                                'grouped' => true,
+                                            ])
+                                        @endforeach
+                                    </div>
+                                </section>
+                            @endif
+                        @endforeach
+                    @else
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                            @foreach($accounts as $account)
+                                @include('livewire.partials.account-card', [
+                                    'account' => $account,
+                                    'meta' => $typeMeta[$account->resolved_type],
+                                    'grouped' => false,
+                                ])
+                            @endforeach
+                        </div>
+                    @endif
+                </div>
+            @else
             <div class="overflow-x-auto">
                 <table class="w-full text-left border-collapse min-w-[780px]">
                     <thead>
@@ -1249,6 +1342,7 @@ new class extends Component
                     </tbody>
                 </table>
             </div>
+            @endif
 
             <!-- Table Footer -->
             <div class="px-6 py-3.5 border-t border-slate-100 bg-slate-50/40 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs font-semibold text-slate-500">
