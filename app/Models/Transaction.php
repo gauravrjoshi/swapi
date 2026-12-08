@@ -26,6 +26,8 @@ class Transaction extends Model implements HasMedia
         'remarks',
         'tag',
         'tag_id',
+        'exclude_from_stats',
+        'is_reconciliation',
         'comment',
         'user_id',
         'type',
@@ -44,6 +46,8 @@ class Transaction extends Model implements HasMedia
         'running_balance' => 'decimal:2',
         'from_account_running_balance' => 'decimal:2',
         'to_account_running_balance' => 'decimal:2',
+        'exclude_from_stats' => 'boolean',
+        'is_reconciliation' => 'boolean',
     ];
 
     protected $appends = [

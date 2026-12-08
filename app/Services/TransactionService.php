@@ -139,6 +139,10 @@ class TransactionService
                 $transaction->save();
                 $transaction->running_balance = $this->updateBalance($fromAccount->id, -(float) $data['amount']);
                 $transaction->save();
+
+                $this->recalculateAccounts([$fromAccount->id, $toAccount->id], false);
+                $transaction->refresh();
+
                 $this->sendTransactionNotification($transaction, 'create');
 
                 return $transaction;
@@ -179,6 +183,14 @@ class TransactionService
             }
 
             $transaction->save();
+
+            $affectedAccountIds = array_values(array_unique(array_filter([
+                $data['account_id'] ?? null,
+                $data['from_account_id'] ?? null,
+                $data['to_account_id'] ?? null,
+            ])));
+            $this->recalculateAccounts($affectedAccountIds, false);
+            $transaction->refresh();
 
             if (!empty($splits) && $type !== 'transfer') {
                 $this->syncSplits($transaction, $splits, (int) $transaction->user_id);
@@ -245,6 +257,12 @@ class TransactionService
     public function deleteTransaction(Transaction $transaction): void
     {
         DB::transaction(function () use ($transaction) {
+            $affectedAccountIds = array_filter([
+                $transaction->account_id,
+                $transaction->from_account_id,
+                $transaction->to_account_id,
+            ]);
+
             // Sibling check for cross-user transfer (linked by ref_no)
             if (in_array($transaction->type, ['credit', 'debit']) && $transaction->from_account_id && $transaction->to_account_id && $transaction->ref_no) {
                 $siblingType = $transaction->type === 'debit' ? 'credit' : 'debit';
@@ -254,6 +272,9 @@ class TransactionService
                     ->first();
 
                 if ($sibling) {
+                    $affectedAccountIds[] = $sibling->account_id;
+                    $affectedAccountIds[] = $sibling->from_account_id;
+                    $affectedAccountIds[] = $sibling->to_account_id;
                     $this->reverseBalanceImpact($sibling);
                     $this->sendTransactionNotification($sibling, 'delete');
                     $sibling->delete();
@@ -263,6 +284,8 @@ class TransactionService
             $this->reverseBalanceImpact($transaction);
             $this->sendTransactionNotification($transaction, 'delete');
             $transaction->delete();
+
+            $this->recalculateAccounts($affectedAccountIds, false);
         });
     }
 
@@ -454,6 +477,15 @@ class TransactionService
                     }
                 }
 
+                $this->recalculateAccounts([
+                    $originalAccountId,
+                    $originalFromAccountId,
+                    $originalToAccountId,
+                    $fromAccount->id,
+                    $toAccount->id,
+                ], false);
+                $transaction->refresh();
+
                 return $transaction;
             }
 
@@ -503,6 +535,16 @@ class TransactionService
             }
 
             $transaction->save();
+
+            $this->recalculateAccounts([
+                $originalAccountId,
+                $originalFromAccountId,
+                $originalToAccountId,
+                $accountId,
+                $fromAccountId,
+                $toAccountId,
+            ], false);
+            $transaction->refresh();
 
             if ($type === 'transfer') {
                 $transaction->splits()->delete();
@@ -562,6 +604,362 @@ class TransactionService
                 'note' => isset($split['note']) && trim((string) $split['note']) !== '' ? trim((string) $split['note']) : null,
             ]);
         }
+    }
+
+    /**
+     * Compute signed balance impact of a transaction row on a specific account.
+     */
+    protected function computeAccountDelta(object $tx, int $accountId, bool $isLiability): float
+    {
+        $amount = (float) $tx->amount;
+        $signed = 0.0;
+
+        if ($tx->type === 'credit' && (int) $tx->account_id === $accountId) {
+            $signed = $amount;
+        } elseif ($tx->type === 'debit' && (int) $tx->account_id === $accountId) {
+            $signed = -$amount;
+        } elseif ($tx->type === 'transfer') {
+            $isFrom = (int) $tx->from_account_id === $accountId;
+            $isTo = (int) $tx->to_account_id === $accountId;
+
+            if ($isFrom && $isTo) {
+                $signed = 0.0;
+            } elseif ($isFrom) {
+                $signed = -$amount;
+            } elseif ($isTo) {
+                $signed = $amount;
+            }
+        }
+
+        return $isLiability ? -$signed : $signed;
+    }
+
+    /**
+     * Fetch all transactions that affect a given account in strict chronological order.
+     */
+    protected function fetchAccountLedgerTransactions(int $accountId): \Illuminate\Support\Collection
+    {
+        return Transaction::withoutGlobalScopes()
+            ->where(function ($q) use ($accountId) {
+                $q->where(function ($sub) use ($accountId) {
+                    $sub->whereIn('type', ['credit', 'debit'])
+                        ->where('account_id', $accountId);
+                })->orWhere(function ($sub) use ($accountId) {
+                    $sub->where('type', 'transfer')
+                        ->where(function ($tq) use ($accountId) {
+                            $tq->where('from_account_id', $accountId)
+                                ->orWhere('to_account_id', $accountId);
+                        });
+                });
+            })
+            ->orderBy('date', 'asc')
+            ->orderByRaw("COALESCE(time, '00:00:00') asc")
+            ->orderBy('id', 'asc')
+            ->get([
+                'id',
+                'date',
+                'time',
+                'type',
+                'amount',
+                'account_id',
+                'from_account_id',
+                'to_account_id',
+                'running_balance',
+                'from_account_running_balance',
+                'to_account_running_balance',
+            ]);
+    }
+
+    /**
+     * Recalculate chronological running balances for multiple accounts.
+     */
+    public function recalculateAccounts(array $accountIds, bool $syncAccountBalance = false): array
+    {
+        $uniqueIds = array_values(array_unique(array_filter(array_map('intval', $accountIds))));
+        $results = [];
+
+        foreach ($uniqueIds as $id) {
+            $results[$id] = $this->recalculateAccountLedger($id, $syncAccountBalance);
+        }
+
+        return $results;
+    }
+
+    /**
+     * Recalculate chronological running balances (and optionally sync final account balance from initial_balance).
+     */
+    public function recalculateAccountLedger(int $accountId, bool $syncAccountBalance = false): array
+    {
+        $account = Account::withTrashed()->withoutGlobalScopes()->find($accountId);
+        if (!$account) {
+            return [
+                'account_id' => $accountId,
+                'transactions_scanned' => 0,
+                'rows_updated' => 0,
+            ];
+        }
+
+        $isLiability = $account->account_type === 'liability';
+        $transactions = $this->fetchAccountLedgerTransactions($accountId);
+
+        $netDelta = 0.0;
+        foreach ($transactions as $tx) {
+            $netDelta = round($netDelta + $this->computeAccountDelta($tx, $accountId, $isLiability), 2);
+        }
+
+        $storedBalance = round((float) $account->balance, 2);
+        $initialBalance = round((float) ($account->initial_balance ?? 0), 2);
+        $expectedFromInitial = round($initialBalance + $netDelta, 2);
+
+        $running = $syncAccountBalance
+            ? $initialBalance
+            : round($storedBalance - $netDelta, 2);
+
+        $rowsUpdated = 0;
+
+        foreach ($transactions as $tx) {
+            $delta = $this->computeAccountDelta($tx, $accountId, $isLiability);
+            $running = round($running + $delta, 2);
+
+            if ($tx->type === 'credit' || $tx->type === 'debit') {
+                if ($tx->running_balance === null || round((float) $tx->running_balance, 2) !== $running) {
+                    DB::table('transactions')
+                        ->where('id', $tx->id)
+                        ->update(['running_balance' => $running]);
+                    $rowsUpdated++;
+                }
+            } elseif ($tx->type === 'transfer') {
+                $updates = [];
+                if ((int) $tx->from_account_id === $accountId) {
+                    if ($tx->from_account_running_balance === null || round((float) $tx->from_account_running_balance, 2) !== $running) {
+                        $updates['from_account_running_balance'] = $running;
+                    }
+                }
+                if ((int) $tx->to_account_id === $accountId) {
+                    if ($tx->to_account_running_balance === null || round((float) $tx->to_account_running_balance, 2) !== $running) {
+                        $updates['to_account_running_balance'] = $running;
+                    }
+                }
+                if (!empty($updates)) {
+                    DB::table('transactions')
+                        ->where('id', $tx->id)
+                        ->update($updates);
+                    $rowsUpdated++;
+                }
+            }
+        }
+
+        if ($syncAccountBalance && round((float) $account->balance, 2) !== $running) {
+            DB::table('accounts')
+                ->where('id', $account->id)
+                ->update([
+                    'balance' => $running,
+                    'updated_at' => now(),
+                ]);
+        }
+
+        $finalBalance = $syncAccountBalance ? $running : $storedBalance;
+
+        return [
+            'account_id' => $account->id,
+            'initial_balance' => $initialBalance,
+            'net_transactions' => $netDelta,
+            'previous_balance' => $storedBalance,
+            'computed_balance' => $finalBalance,
+            'expected_from_initial' => $expectedFromInitial,
+            'balance_drift' => round($storedBalance - $expectedFromInitial, 2),
+            'transactions_scanned' => $transactions->count(),
+            'rows_updated' => $rowsUpdated,
+        ];
+    }
+
+    /**
+     * Inspect an account's ledger health and chronological balance as of a given date (read-only).
+     */
+    public function getAccountLedgerSummary(int $accountId, ?string $asOfDate = null): array
+    {
+        $account = Account::withTrashed()->withoutGlobalScopes()->findOrFail($accountId);
+        $isLiability = $account->account_type === 'liability';
+        $transactions = $this->fetchAccountLedgerTransactions($accountId);
+
+        $netAll = 0.0;
+        $netUpToDate = 0.0;
+        $countUpToDate = 0;
+
+        foreach ($transactions as $tx) {
+            $delta = $this->computeAccountDelta($tx, $accountId, $isLiability);
+            $netAll = round($netAll + $delta, 2);
+
+            $txDate = $tx->date instanceof \Carbon\Carbon
+                ? $tx->date->toDateString()
+                : substr((string) $tx->date, 0, 10);
+
+            if ($asOfDate === null || $txDate <= $asOfDate) {
+                $netUpToDate = round($netUpToDate + $delta, 2);
+                $countUpToDate++;
+            }
+        }
+
+        $storedBalance = round((float) $account->balance, 2);
+        $initialBalance = round((float) ($account->initial_balance ?? 0), 2);
+        $expectedFromInitial = round($initialBalance + $netAll, 2);
+        $effectiveOpening = round($storedBalance - $netAll, 2);
+        $balanceAsOfDate = round($effectiveOpening + $netUpToDate, 2);
+
+        // Count rows whose stored running balance differs from chronological replay
+        $running = $effectiveOpening;
+        $outOfSyncRows = 0;
+        foreach ($transactions as $tx) {
+            $running = round($running + $this->computeAccountDelta($tx, $accountId, $isLiability), 2);
+            if ($tx->type === 'credit' || $tx->type === 'debit') {
+                if ($tx->running_balance === null || round((float) $tx->running_balance, 2) !== $running) {
+                    $outOfSyncRows++;
+                }
+            } elseif ($tx->type === 'transfer') {
+                $mismatch = false;
+                if ((int) $tx->from_account_id === $accountId
+                    && ($tx->from_account_running_balance === null || round((float) $tx->from_account_running_balance, 2) !== $running)) {
+                    $mismatch = true;
+                }
+                if ((int) $tx->to_account_id === $accountId
+                    && ($tx->to_account_running_balance === null || round((float) $tx->to_account_running_balance, 2) !== $running)) {
+                    $mismatch = true;
+                }
+                if ($mismatch) {
+                    $outOfSyncRows++;
+                }
+            }
+        }
+
+        return [
+            'account_id' => $account->id,
+            'account_type' => $account->account_type,
+            'is_liability' => $isLiability,
+            'initial_balance' => $initialBalance,
+            'stored_balance' => $storedBalance,
+            'net_transactions_all' => $netAll,
+            'net_transactions_up_to_date' => $netUpToDate,
+            'expected_from_initial' => $expectedFromInitial,
+            'ledger_drift' => round($storedBalance - $expectedFromInitial, 2),
+            'effective_opening_balance' => $effectiveOpening,
+            'balance_as_of_date' => $balanceAsOfDate,
+            'as_of_date' => $asOfDate,
+            'transactions_count' => $transactions->count(),
+            'transactions_up_to_date_count' => $countUpToDate,
+            'out_of_sync_rows' => $outOfSyncRows,
+        ];
+    }
+
+    /**
+     * Reconcile an account's UNNATI balance to match the user's real bank/statement balance.
+     *
+     * Supports two modes:
+     * - 'adjustment' (default): inserts a Balance Adjustment transaction on $asOfDate (optionally excluded from stats/budgets).
+     * - 'opening_balance': updates initial_balance without adding a transaction row and rebuilds the chronological ledger.
+     */
+    public function reconcileAccount(Account $account, float $actualBalance, array $options = []): array
+    {
+        return DB::transaction(function () use ($account, $actualBalance, $options) {
+            $mode = ($options['mode'] ?? 'adjustment') === 'opening_balance'
+                ? 'opening_balance'
+                : 'adjustment';
+            $asOfDate = !empty($options['date']) ? (string) $options['date'] : now()->toDateString();
+            $today = now()->toDateString();
+            $txTime = !empty($options['time'])
+                ? (string) $options['time']
+                : ($asOfDate < $today ? '23:59:59' : now()->toTimeString());
+            $description = !empty($options['description'])
+                ? trim((string) $options['description'])
+                : 'Balance Reconciliation Adjustment';
+            $excludeFromStats = array_key_exists('exclude_from_stats', $options)
+                ? (bool) $options['exclude_from_stats']
+                : true;
+            $userId = (int) ($options['user_id'] ?? Auth::id() ?? $account->user_id);
+
+            $summary = $this->getAccountLedgerSummary($account->id, $asOfDate);
+            $previousBalance = $summary['stored_balance'];
+            $unnatiBalanceAsOf = $summary['balance_as_of_date'];
+            $actualRounded = round($actualBalance, 2);
+            $difference = round($actualRounded - $unnatiBalanceAsOf, 2);
+
+            if (abs($difference) < 0.01) {
+                $ledger = $this->recalculateAccountLedger($account->id, false);
+                $account->refresh();
+                $account->last_reconciled_at = now();
+                $account->save();
+
+                return [
+                    'account' => $account->fresh(['user', 'holders']),
+                    'mode' => 'matched',
+                    'difference' => 0.0,
+                    'previous_balance' => $previousBalance,
+                    'new_balance' => round((float) $account->balance, 2),
+                    'transaction' => null,
+                    'ledger' => $ledger,
+                ];
+            }
+
+            if ($mode === 'opening_balance') {
+                $newInitialBalance = round($actualRounded - $summary['net_transactions_up_to_date'], 2);
+                $account->initial_balance = $newInitialBalance;
+                $account->last_reconciled_at = now();
+                $account->save();
+
+                $ledger = $this->recalculateAccountLedger($account->id, true);
+                $account->refresh();
+
+                return [
+                    'account' => $account->fresh(['user', 'holders']),
+                    'mode' => 'opening_balance',
+                    'difference' => $difference,
+                    'previous_balance' => $previousBalance,
+                    'new_balance' => round((float) $account->balance, 2),
+                    'new_initial_balance' => $newInitialBalance,
+                    'transaction' => null,
+                    'ledger' => $ledger,
+                ];
+            }
+
+            // Mode: adjustment transaction
+            $isLiability = $account->account_type === 'liability';
+            if ($isLiability) {
+                // Liability balance is positive debt: debit increases debt, credit reduces debt
+                $txType = $difference > 0 ? 'debit' : 'credit';
+            } else {
+                $txType = $difference > 0 ? 'credit' : 'debit';
+            }
+
+            $adjustmentTx = $this->createTransaction([
+                'user_id' => $userId,
+                'date' => $asOfDate,
+                'time' => $txTime,
+                'type' => $txType,
+                'account_id' => $account->id,
+                'account' => $account->name,
+                'amount' => abs($difference),
+                'description' => $description,
+                'transaction_details' => $description,
+                'tag' => 'Balance Adjustment',
+                'exclude_from_stats' => $excludeFromStats,
+                'is_reconciliation' => true,
+            ]);
+
+            $account->refresh();
+            $account->last_reconciled_at = now();
+            $account->save();
+
+            $ledger = $this->getAccountLedgerSummary($account->id, $asOfDate);
+
+            return [
+                'account' => $account->fresh(['user', 'holders']),
+                'mode' => 'adjustment',
+                'difference' => $difference,
+                'previous_balance' => $previousBalance,
+                'new_balance' => round((float) $account->balance, 2),
+                'transaction' => $adjustmentTx,
+                'ledger' => $ledger,
+            ];
+        });
     }
 
     /**
@@ -713,7 +1111,7 @@ class TransactionService
 
     public function getTransactionSums(int $userId, array $filters = []): array
     {
-        $query = Transaction::query();
+        $query = Transaction::query()->where('exclude_from_stats', false);
         $query = $this->applyFilters($query, $userId, $filters);
 
         $sums = $query->groupBy('type')
@@ -790,8 +1188,8 @@ class TransactionService
      */
     protected function checkBudgetThresholds(Transaction $transaction): void
     {
-        // Only run for debit (expense) transactions that have a category (tag)
-        if ($transaction->type !== 'debit' || empty($transaction->tag)) {
+        // Only run for debit (expense) transactions that have a category (tag) and are included in stats
+        if ($transaction->type !== 'debit' || empty($transaction->tag) || $transaction->exclude_from_stats || $transaction->is_reconciliation) {
             return;
         }
 
@@ -840,6 +1238,7 @@ class TransactionService
                     ->where('unid', $user->unid);
             })
             ->where('type', 'debit')
+            ->where('exclude_from_stats', false)
             ->where('id', '!=', $transaction->id)
             ->whereBetween('date', [$startOfMonth, $endOfMonth])
             ->where(function ($query) use ($tag, $tagId) {

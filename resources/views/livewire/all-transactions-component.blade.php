@@ -483,6 +483,17 @@ new class extends Component {
             }
         @endphp
         <div class="flex flex-wrap gap-3">
+            @if(count($selectedAccountIds) === 1)
+                <a href="/accounts?reconcile={{ $selectedAccountIds[0] }}"
+                    class="bg-teal-50 border border-teal-200 text-teal-700 px-5 py-3 rounded-2xl font-bold hover:bg-teal-100 transition-all flex items-center gap-2 shadow-sm"
+                    title="Align this account's balance with your real bank statement">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                    Reconcile
+                </a>
+            @endif
             <a href="{{ route('transactions.download', ['search' => $search, 'type' => $typeFilter, 'user' => $canViewAllTransactions ? $userFilter : null, 'account' => $accountFilter, 'tag' => $tagFilter, 'from' => $fromDate, 'to' => $toDate]) }}"
                 class="bg-white border border-slate-200 text-slate-600 px-5 py-3 rounded-2xl font-bold hover:bg-slate-50 transition-all flex items-center gap-2 shadow-sm">
                 <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24"
@@ -1040,6 +1051,23 @@ new class extends Component {
                                     <p class="text-sm font-bold text-slate-800">
                                         {{ $txLabel }}
                                     </p>
+                                    @if($tx->is_reconciliation)
+                                        <span
+                                            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-teal-50 text-teal-700 border border-teal-200/70 text-[10px] font-black uppercase tracking-wider shrink-0"
+                                            title="{{ $tx->exclude_from_stats ? 'Balance reconciliation adjustment (excluded from monthly stats & budgets)' : 'Balance reconciliation adjustment' }}">
+                                            <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                            </svg>
+                                            Reconciled
+                                        </span>
+                                    @endif
+                                    @if($tx->exclude_from_stats)
+                                        <span
+                                            class="inline-flex items-center px-2 py-0.5 rounded-lg bg-slate-100 text-slate-500 border border-slate-200/70 text-[10px] font-bold shrink-0"
+                                            title="Excluded from Dashboard Expense/Income charts and Budgets">
+                                            Excluded from stats
+                                        </span>
+                                    @endif
                                     @if($isTrackedRecurring)
                                         <a href="/recurring"
                                             class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-purple-50 text-purple-600 hover:bg-purple-600 hover:text-white border border-purple-200/60 transition-all text-[10px] font-black uppercase tracking-wider shrink-0"

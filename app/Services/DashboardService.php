@@ -75,8 +75,8 @@ class DashboardService
      */
     protected function getFinancialSummary(?int $userId, ?string $startDate, ?string $endDate, Collection $accounts): array
     {
-        $creditsQuery = Transaction::where('type', 'credit');
-        $debitsQuery = Transaction::where('type', 'debit');
+        $creditsQuery = Transaction::where('type', 'credit')->where('exclude_from_stats', false);
+        $debitsQuery = Transaction::where('type', 'debit')->where('exclude_from_stats', false);
 
         if ($userId) {
             $creditsQuery->where('user_id', $userId);
@@ -192,6 +192,7 @@ class DashboardService
                 ->whereBetween('date', [$monthStart, $monthEnd]);
 
             $mIncomeQuery = Transaction::where('type', 'credit')
+                ->where('exclude_from_stats', false)
                 ->where(function ($q) {
                     $q->whereNull('from_account_id')
                         ->orWhereNull('to_account_id');
@@ -199,6 +200,7 @@ class DashboardService
                 ->whereBetween('date', [$monthStart, $monthEnd]);
 
             $mExpenseQuery = Transaction::where('type', 'debit')
+                ->where('exclude_from_stats', false)
                 ->where(function ($q) {
                     $q->whereNull('from_account_id')
                         ->orWhereNull('to_account_id');
@@ -253,6 +255,7 @@ class DashboardService
     {
         $debitsPeriodQuery = Transaction::with('splits')
             ->where('type', 'debit')
+            ->where('exclude_from_stats', false)
             ->where(function ($q) {
                 $q->whereNull('from_account_id')
                     ->orWhereNull('to_account_id');
@@ -344,6 +347,7 @@ class DashboardService
                     ->where('unid', $user->unid);
             })
             ->where('type', 'debit')
+            ->where('exclude_from_stats', false)
             ->whereBetween('date', [$startOfMonth, $endOfMonth])
             ->get(['id', 'amount', 'tag', 'tag_id']);
 

@@ -22,6 +22,7 @@ class BudgetController extends Controller
 
         $monthlyDebits = Transaction::with('splits')
             ->where('type', 'debit')
+            ->where('exclude_from_stats', false)
             ->whereBetween('date', [$startOfMonth, $endOfMonth])
             ->get(['id', 'amount', 'tag', 'tag_id']);
 
@@ -103,6 +104,7 @@ class BudgetController extends Controller
 
         $monthlyDebits = Transaction::with('splits')
             ->where('type', 'debit')
+            ->where('exclude_from_stats', false)
             ->whereBetween('date', [$startOfMonth, $endOfMonth])
             ->get(['id', 'amount', 'tag', 'tag_id']);
 

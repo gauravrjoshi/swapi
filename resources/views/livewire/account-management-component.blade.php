@@ -6,6 +6,7 @@ use App\Models\Account;
 use App\Models\Transaction;
 use App\Models\User;
 use App\Services\AccountService;
+use App\Services\TransactionService;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -62,6 +63,26 @@ new class extends Component
     // Other modals
     public $sharingAccountId = null;
     public $confirmingDeletionId = null;
+
+    // Reconcile & Ledger Sync modal
+    #[Url]
+    public $reconcile = null;
+    public $reconcilingAccountId = null;
+    public $reconcileActualBalance = '';
+    public string $reconcileDate = '';
+    public string $reconcileMode = 'adjustment'; // adjustment | opening_balance
+    public string $reconcileDescription = 'Balance Reconciliation Adjustment';
+    public bool $reconcileExcludeFromStats = true;
+
+    public function mount(): void
+    {
+        if (!empty($this->reconcile) && is_numeric($this->reconcile)) {
+            $account = Account::with(['user', 'holders'])->find((int) $this->reconcile);
+            if ($account && ($account->isOwnedBy(Auth::id()) || Auth::user()?->is_admin)) {
+                $this->openReconcile($account->id);
+            }
+        }
+    }
 
     protected function defaultMeta(): array
     {
@@ -290,6 +311,135 @@ new class extends Component
         $this->sharingAccountId = null;
     }
 
+    public function openReconcile($id): void
+    {
+        $account = Account::with(['user', 'holders'])->findOrFail($id);
+        if (!$account->isOwnedBy(Auth::id()) && !Auth::user()->is_admin) {
+            session()->flash('account-error', 'No permission to reconcile this account.');
+            return;
+        }
+
+        $this->resetValidation();
+        $this->reconcilingAccountId = $account->id;
+        $this->reconcileDate = now()->toDateString();
+        $this->reconcileActualBalance = number_format((float) $account->balance, 2, '.', '');
+        $this->reconcileMode = 'adjustment';
+        $this->reconcileDescription = 'Balance Reconciliation Adjustment';
+        $this->reconcileExcludeFromStats = true;
+    }
+
+    public function closeReconcile(): void
+    {
+        $this->resetValidation();
+        $this->reconcilingAccountId = null;
+        $this->reconcile = null;
+    }
+
+    public function recalculateSingleAccount(TransactionService $txService, bool $syncBalance = false): void
+    {
+        if (!$this->reconcilingAccountId) {
+            return;
+        }
+
+        $account = Account::with(['user', 'holders'])->findOrFail($this->reconcilingAccountId);
+        if (!$account->isOwnedBy(Auth::id()) && !Auth::user()->is_admin) {
+            session()->flash('account-error', 'No permission to recalculate this account.');
+            return;
+        }
+
+        $result = $txService->recalculateAccountLedger($account->id, $syncBalance);
+        $account->refresh();
+        $this->reconcileActualBalance = number_format((float) $account->balance, 2, '.', '');
+
+        $rowsUpdated = (int) ($result['rows_updated'] ?? 0);
+        if ($syncBalance) {
+            session()->flash(
+                'account-message',
+                "Rebuilt {$account->name} ledger from Opening Balance (₹" . number_format((float) $result['computed_balance'], 2) . ") and updated {$rowsUpdated} running balance " . Str::plural('row', $rowsUpdated) . '.'
+            );
+        } else {
+            session()->flash(
+                'account-message',
+                $rowsUpdated > 0
+                    ? "Recalculated chronological running balances for {$account->name} ({$rowsUpdated} " . Str::plural('row', $rowsUpdated) . " updated)."
+                    : "{$account->name} running balances are already in chronological order."
+            );
+        }
+    }
+
+    public function recalculateAllAccounts(AccountService $accountService, TransactionService $txService): void
+    {
+        $accounts = $accountService->getAccounts(Auth::id());
+        $totalUpdated = 0;
+        $accountsFixed = 0;
+
+        foreach ($accounts as $account) {
+            $result = $txService->recalculateAccountLedger($account->id, false);
+            $updated = (int) ($result['rows_updated'] ?? 0);
+            if ($updated > 0) {
+                $totalUpdated += $updated;
+                $accountsFixed++;
+            }
+        }
+
+        if ($totalUpdated > 0) {
+            session()->flash(
+                'account-message',
+                "Recalculated running balances across {$accountsFixed} " . Str::plural('account', $accountsFixed) . " ({$totalUpdated} " . Str::plural('row', $totalUpdated) . " updated)."
+            );
+        } else {
+            session()->flash('account-message', 'All account ledgers are already chronologically in sync.');
+        }
+    }
+
+    public function submitReconcile(TransactionService $txService): void
+    {
+        if (!$this->reconcilingAccountId) {
+            return;
+        }
+
+        $account = Account::with(['user', 'holders'])->findOrFail($this->reconcilingAccountId);
+        if (!$account->isOwnedBy(Auth::id()) && !Auth::user()->is_admin) {
+            session()->flash('account-error', 'No permission to reconcile this account.');
+            return;
+        }
+
+        $this->validate([
+            'reconcileActualBalance' => 'required|numeric',
+            'reconcileDate' => 'required|date_format:Y-m-d',
+            'reconcileMode' => 'required|in:adjustment,opening_balance',
+            'reconcileDescription' => 'nullable|string|max:255',
+        ]);
+
+        $result = $txService->reconcileAccount($account, (float) $this->reconcileActualBalance, [
+            'mode' => $this->reconcileMode,
+            'date' => $this->reconcileDate,
+            'description' => trim($this->reconcileDescription) !== '' ? trim($this->reconcileDescription) : 'Balance Reconciliation Adjustment',
+            'exclude_from_stats' => $this->reconcileExcludeFromStats,
+            'user_id' => Auth::id(),
+        ]);
+
+        $mode = $result['mode'];
+        $diff = (float) $result['difference'];
+
+        if ($mode === 'matched') {
+            session()->flash('account-message', "{$account->name} matches your bank balance and has been marked reconciled.");
+        } elseif ($mode === 'opening_balance') {
+            session()->flash(
+                'account-message',
+                "Reconciled {$account->name} by updating Opening Balance to ₹" . number_format((float) ($result['new_initial_balance'] ?? 0), 2) . ' and recalculating all running balances.'
+            );
+        } else {
+            $sign = $diff >= 0 ? '+' : '-';
+            session()->flash(
+                'account-message',
+                "Reconciled {$account->name} ({$sign}₹" . number_format(abs($diff), 2) . " adjustment posted" . ($this->reconcileExcludeFromStats ? ', excluded from stats/budgets' : '') . ")."
+            );
+        }
+
+        $this->closeReconcile();
+    }
+
     public function toggleGrouped()
     {
         $this->grouped = !$this->grouped;
@@ -340,7 +490,7 @@ new class extends Component
         return $account->is_savings ? 'savings' : 'general';
     }
 
-    public function with(AccountService $accountService)
+    public function with(AccountService $accountService, TransactionService $transactionService)
     {
         $allAccounts = $accountService->getAccounts(Auth::id());
         $accountIds = $allAccounts->pluck('id')->all();
@@ -461,6 +611,17 @@ new class extends Component
             ? ($allAccounts->firstWhere('id', $this->sharingAccountId) ?? Account::with(['user', 'holders'])->find($this->sharingAccountId))
             : null;
 
+        $reconcilingAccount = $this->reconcilingAccountId
+            ? ($allAccounts->firstWhere('id', $this->reconcilingAccountId) ?? Account::with(['user', 'holders'])->find($this->reconcilingAccountId))
+            : null;
+
+        $reconcileSummary = $reconcilingAccount
+            ? $transactionService->getAccountLedgerSummary(
+                $reconcilingAccount->id,
+                $this->reconcileDate !== '' ? $this->reconcileDate : now()->toDateString()
+            )
+            : null;
+
         $workspaceUsers = User::orderBy('name')->get(['id', 'name', 'email']);
 
         return [
@@ -475,6 +636,8 @@ new class extends Component
             'netWorth' => $netWorth,
             'deletingAccount' => $deletingAccount,
             'shareAccount' => $shareAccount,
+            'reconcilingAccount' => $reconcilingAccount,
+            'reconcileSummary' => $reconcileSummary,
             'workspaceUsers' => $workspaceUsers,
             'selectedTypes' => $selectedTypes,
         ];
@@ -495,13 +658,25 @@ new class extends Component
             <p class="text-slate-500 mt-1">Manage your bank, cash, savings, investment, insurance policy, and liability accounts — individual or joint</p>
         </div>
 
-        <button type="button" wire:click="openCreate"
-            class="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-3 rounded-2xl font-bold transition-all shadow-lg shadow-indigo-100 flex items-center gap-2 shrink-0 active:scale-95">
-            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
-                <path fill-rule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clip-rule="evenodd" />
-            </svg>
-            New Account
-        </button>
+        <div class="flex flex-wrap items-center gap-2.5 shrink-0">
+            @if($totalAccountsCount > 0)
+                <button type="button" wire:click="recalculateAllAccounts" wire:loading.attr="disabled"
+                    class="bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 px-4 py-3 rounded-2xl font-bold text-sm transition-all shadow-xs flex items-center gap-2 cursor-pointer"
+                    title="Recalculate chronological Balance After across all your accounts">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-teal-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                    </svg>
+                    <span>Sync Ledgers</span>
+                </button>
+            @endif
+            <button type="button" wire:click="openCreate"
+                class="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-3 rounded-2xl font-bold transition-all shadow-lg shadow-indigo-100 flex items-center gap-2 shrink-0 active:scale-95 cursor-pointer">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                    <path fill-rule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clip-rule="evenodd" />
+                </svg>
+                New Account
+            </button>
+        </div>
     </header>
 
     <!-- Flash Notifications -->
@@ -880,12 +1055,24 @@ new class extends Component
                                                         x-text="showBalances ? '{{ ($isLiability && $account->balance > 0) || $account->balance < 0 ? '-' : '' }}₹{{ number_format(abs($account->balance), 2) }}' : '₹ ••••'"></div>
                                                     <div class="text-[11px] font-semibold text-slate-400 tabular-nums mt-0.5"
                                                         x-text="showBalances ? '{{ $isInsurance ? 'Fund Value' : 'Init: ₹' . number_format($account->initial_balance ?? 0, 2) }}' : '{{ $isInsurance ? 'Fund Value' : 'Init: ₹ ••••' }}'"></div>
+                                                    @if($account->last_reconciled_at)
+                                                        <div class="text-[10px] font-bold text-teal-600 mt-0.5" title="Last reconciled {{ $account->last_reconciled_at->format('d M Y, h:i A') }}">
+                                                            Reconciled {{ $account->last_reconciled_at->format('d M') }}
+                                                        </div>
+                                                    @endif
                                                 @endif
                                             </td>
 
                                             <!-- Actions -->
                                             <td class="px-6 py-4 text-right whitespace-nowrap">
                                                 <div class="inline-flex items-center justify-end gap-1">
+                                                    <button type="button" wire:click="openReconcile({{ $account->id }})"
+                                                        class="p-2 text-slate-400 hover:text-teal-600 hover:bg-teal-50 rounded-xl transition-all cursor-pointer"
+                                                        title="Reconcile balance & sync ledger">
+                                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                        </svg>
+                                                    </button>
                                                     <a href="{{ $txUrl }}"
                                                         class="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition-all"
                                                         title="View account transactions">
@@ -1010,10 +1197,22 @@ new class extends Component
                                                 x-text="showBalances ? '{{ ($isLiability && $account->balance > 0) || $account->balance < 0 ? '-' : '' }}₹{{ number_format(abs($account->balance), 2) }}' : '₹ ••••'"></div>
                                             <div class="text-[11px] font-semibold text-slate-400 tabular-nums mt-0.5"
                                                 x-text="showBalances ? '{{ $isInsurance ? 'Fund Value' : 'Init: ₹' . number_format($account->initial_balance ?? 0, 2) }}' : '{{ $isInsurance ? 'Fund Value' : 'Init: ₹ ••••' }}'"></div>
+                                            @if($account->last_reconciled_at)
+                                                <div class="text-[10px] font-bold text-teal-600 mt-0.5" title="Last reconciled {{ $account->last_reconciled_at->format('d M Y, h:i A') }}">
+                                                    Reconciled {{ $account->last_reconciled_at->format('d M') }}
+                                                </div>
+                                            @endif
                                         @endif
                                     </td>
                                     <td class="px-6 py-4 text-right whitespace-nowrap">
                                         <div class="inline-flex items-center justify-end gap-1">
+                                            <button type="button" wire:click="openReconcile({{ $account->id }})"
+                                                class="p-2 text-slate-400 hover:text-teal-600 hover:bg-teal-50 rounded-xl transition-all cursor-pointer"
+                                                title="Reconcile balance & sync ledger">
+                                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                </svg>
+                                            </button>
                                             <a href="{{ $txUrl }}"
                                                 class="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition-all"
                                                 title="View account transactions">
@@ -1413,6 +1612,237 @@ new class extends Component
                     <button type="button" wire:click="deleteAccount"
                         class="flex-1 py-3 bg-rose-600 text-white rounded-xl font-bold hover:bg-rose-700 transition-all shadow-md shadow-rose-100">Delete</button>
                 </div>
+            </div>
+        </div>
+        @endteleport
+    @endif
+
+    {{-- Reconcile & Sync Ledger Modal --}}
+    @if($reconcilingAccountId && $reconcilingAccount && $reconcileSummary)
+        @php
+            $recIsLiability = (bool) $reconcileSummary['is_liability'];
+            $recUnnatiBalance = (float) $reconcileSummary['balance_as_of_date'];
+            $recActualInput = is_numeric($reconcileActualBalance) ? round((float) $reconcileActualBalance, 2) : null;
+            $recDiff = $recActualInput !== null ? round($recActualInput - $recUnnatiBalance, 2) : null;
+            $recIsMatched = $recDiff !== null && abs($recDiff) < 0.01;
+            $recProjectedOpening = $recActualInput !== null
+                ? round($recActualInput - (float) $reconcileSummary['net_transactions_up_to_date'], 2)
+                : null;
+            $recAdjustmentDirection = null;
+            if ($recDiff !== null && !$recIsMatched) {
+                if ($recIsLiability) {
+                    $recAdjustmentDirection = $recDiff > 0 ? 'Debit (increases owed balance)' : 'Credit (reduces owed balance)';
+                } else {
+                    $recAdjustmentDirection = $recDiff > 0 ? 'Credit (+₹' . number_format(abs($recDiff), 2) . ')' : 'Debit (-₹' . number_format(abs($recDiff), 2) . ')';
+                }
+            }
+            $recOutOfSync = (int) $reconcileSummary['out_of_sync_rows'];
+            $recLedgerDrift = (float) $reconcileSummary['ledger_drift'];
+            $recHasDrift = abs($recLedgerDrift) >= 0.01;
+        @endphp
+        @teleport('body')
+        <div class="fixed inset-0 z-[99999] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm"
+            role="dialog" aria-modal="true" wire:click.self="closeReconcile" @keydown.escape.window="$wire.closeReconcile()">
+            <div class="bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-2xl overflow-hidden" style="max-height:90vh;overflow-y:auto">
+                {{-- Header --}}
+                <div class="px-7 py-5 text-white flex justify-between items-center sticky top-0 z-10"
+                    style="background: linear-gradient(to bottom right, #0f766e, #0d9488);">
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h2 class="text-lg font-bold">Reconcile &amp; Sync Ledger</h2>
+                            <span class="px-2 py-0.5 rounded-lg bg-white/20 text-[10px] font-black uppercase tracking-wider">
+                                {{ $reconcilingAccount->name }}
+                            </span>
+                        </div>
+                        <p class="text-teal-100 text-xs mt-1">
+                            Align UNNATI with your real bank balance and keep every Balance After row chronologically accurate.
+                        </p>
+                    </div>
+                    <button type="button" wire:click="closeReconcile" class="p-1.5 rounded-xl text-teal-100 hover:text-white hover:bg-white/15 transition-all cursor-pointer">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+
+                <form wire:submit="submitReconcile" class="p-7 space-y-5">
+                    {{-- Ledger Health Card --}}
+                    <div class="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4 space-y-3">
+                        <div class="grid grid-cols-3 gap-3">
+                            <div class="bg-white rounded-xl p-3 border border-slate-100">
+                                <p class="text-[10px] font-black uppercase tracking-wider text-slate-400">Opening Balance</p>
+                                <p class="text-sm font-black text-slate-800 tabular-nums mt-1">
+                                    ₹{{ number_format((float) $reconcileSummary['initial_balance'], 2) }}
+                                </p>
+                            </div>
+                            <div class="bg-white rounded-xl p-3 border border-slate-100">
+                                <p class="text-[10px] font-black uppercase tracking-wider text-slate-400">Net Txns ({{ $reconcileSummary['transactions_count'] }})</p>
+                                <p class="text-sm font-black tabular-nums mt-1 {{ $reconcileSummary['net_transactions_all'] >= 0 ? 'text-emerald-600' : 'text-rose-600' }}">
+                                    {{ $reconcileSummary['net_transactions_all'] >= 0 ? '+' : '-' }}₹{{ number_format(abs((float) $reconcileSummary['net_transactions_all']), 2) }}
+                                </p>
+                            </div>
+                            <div class="bg-white rounded-xl p-3 border border-teal-100">
+                                <p class="text-[10px] font-black uppercase tracking-wider text-teal-600">
+                                    UNNATI ({{ \Carbon\Carbon::parse($reconcileDate ?: now()->toDateString())->format('d M Y') }})
+                                </p>
+                                <p class="text-sm font-black text-slate-900 tabular-nums mt-1">
+                                    ₹{{ number_format($recUnnatiBalance, 2) }}
+                                </p>
+                            </div>
+                        </div>
+
+                        @if($recOutOfSync > 0 || $recHasDrift)
+                            <div class="rounded-xl bg-amber-50 border border-amber-200/80 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div class="text-xs text-amber-800 space-y-0.5">
+                                    @if($recOutOfSync > 0)
+                                        <p class="font-bold">{{ $recOutOfSync }} {{ Str::plural('transaction', $recOutOfSync) }} {{ $recOutOfSync === 1 ? 'has' : 'have' }} an out-of-order Balance After value.</p>
+                                    @endif
+                                    @if($recHasDrift)
+                                        <p class="text-amber-700">
+                                            Stored balance (₹{{ number_format((float) $reconcileSummary['stored_balance'], 2) }}) differs from Opening + Txns (₹{{ number_format((float) $reconcileSummary['expected_from_initial'], 2) }}) by ₹{{ number_format(abs($recLedgerDrift), 2) }}.
+                                        </p>
+                                    @endif
+                                </div>
+                                <div class="flex flex-wrap items-center gap-2 shrink-0">
+                                    @if($recOutOfSync > 0)
+                                        <button type="button" wire:click="recalculateSingleAccount(false)"
+                                            class="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[11px] font-bold transition-all cursor-pointer">
+                                            Fix Balance After
+                                        </button>
+                                    @endif
+                                    @if($recHasDrift)
+                                        <button type="button" wire:click="recalculateSingleAccount(true)"
+                                            class="px-3 py-1.5 bg-white hover:bg-amber-100 text-amber-800 border border-amber-300 rounded-xl text-[11px] font-bold transition-all cursor-pointer"
+                                            title="Reset current balance to Opening Balance + all transactions">
+                                            Rebuild from Opening
+                                        </button>
+                                    @endif
+                                </div>
+                            </div>
+                        @else
+                            <div class="flex items-center justify-between text-xs text-emerald-700 px-1">
+                                <span class="flex items-center gap-1.5 font-semibold">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-emerald-500" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd" />
+                                    </svg>
+                                    All chronological running balances are in sync
+                                </span>
+                                @if($reconcilingAccount->last_reconciled_at)
+                                    <span class="text-[11px] text-slate-400 font-semibold">
+                                        Last reconciled {{ $reconcilingAccount->last_reconciled_at->format('d M Y, h:i A') }}
+                                    </span>
+                                @endif
+                            </div>
+                        @endif
+                    </div>
+
+                    {{-- Bank Balance Input & Statement Date --}}
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div class="space-y-1.5">
+                            <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">
+                                {{ $recIsLiability ? 'Actual Owed Balance (₹)' : 'Actual Bank Balance (₹)' }} *
+                            </label>
+                            <input type="number" step="0.01" wire:model.live.debounce.200ms="reconcileActualBalance"
+                                placeholder="e.g. 24510.00"
+                                class="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-base font-black text-slate-900 tabular-nums focus:bg-white focus:ring-4 focus:ring-teal-50 focus:border-teal-500 transition-all">
+                            @error('reconcileActualBalance') <span class="text-rose-500 text-xs font-bold ml-1">{{ $message }}</span> @enderror
+                        </div>
+
+                        <div class="space-y-1.5">
+                            <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">
+                                Statement / As-of Date *
+                            </label>
+                            <input type="date" wire:model.live="reconcileDate"
+                                class="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold text-slate-800 focus:bg-white focus:ring-4 focus:ring-teal-50 focus:border-teal-500 transition-all">
+                            @error('reconcileDate') <span class="text-rose-500 text-xs font-bold ml-1">{{ $message }}</span> @enderror
+                        </div>
+                    </div>
+
+                    {{-- Live Difference Preview --}}
+                    @if($recDiff !== null)
+                        @if($recIsMatched)
+                            <div class="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 flex items-center gap-3">
+                                <div class="h-9 w-9 rounded-xl bg-emerald-500 text-white flex items-center justify-center shrink-0">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd" />
+                                    </svg>
+                                </div>
+                                <div>
+                                    <p class="text-sm font-black text-emerald-800">Balances Match Exactly (₹0.00 difference)</p>
+                                    <p class="text-xs text-emerald-700 mt-0.5">No adjustment entry needed — click below to stamp this account as reconciled.</p>
+                                </div>
+                            </div>
+                        @else
+                            <div class="rounded-2xl bg-indigo-50/80 border border-indigo-200 p-4 space-y-1.5">
+                                <div class="flex items-center justify-between gap-2">
+                                    <span class="text-xs font-black uppercase tracking-wider text-indigo-700">Difference to Align</span>
+                                    <span class="text-base font-black tabular-nums {{ $recDiff > 0 ? 'text-emerald-700' : 'text-rose-600' }}">
+                                        {{ $recDiff > 0 ? '+' : '-' }}₹{{ number_format(abs($recDiff), 2) }}
+                                    </span>
+                                </div>
+                                <p class="text-xs text-indigo-800">
+                                    @if($reconcileMode === 'opening_balance')
+                                        Will update <strong>Opening Balance</strong> from ₹{{ number_format((float) $reconcileSummary['initial_balance'], 2) }} to <strong>₹{{ number_format((float) $recProjectedOpening, 2) }}</strong> (no transaction added) and recalculate all running balances.
+                                    @else
+                                        Will post a <strong>{{ $recAdjustmentDirection }}</strong> Balance Adjustment on <strong>{{ \Carbon\Carbon::parse($reconcileDate)->format('d M Y') }}</strong> and recalculate subsequent running balances.
+                                    @endif
+                                </p>
+                            </div>
+
+                            {{-- Alignment Strategy Selector --}}
+                            <div class="space-y-2">
+                                <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">How should UNNATI align this difference?</label>
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <button type="button" wire:click="$set('reconcileMode', 'adjustment')"
+                                        class="text-left p-3.5 rounded-2xl border-2 transition-all cursor-pointer {{ $reconcileMode === 'adjustment' ? 'border-teal-500 bg-teal-50/50 shadow-xs' : 'border-slate-200 bg-white hover:border-slate-300' }}">
+                                        <div class="flex items-center justify-between">
+                                            <span class="text-xs font-black text-slate-900">Balance Adjustment Entry</span>
+                                            <span class="px-1.5 py-0.5 rounded bg-teal-100 text-teal-700 text-[9px] font-black uppercase">Recommended</span>
+                                        </div>
+                                        <p class="text-[11px] text-slate-500 mt-1">Logs a clear adjustment on the selected date for missing past entries.</p>
+                                    </button>
+                                    <button type="button" wire:click="$set('reconcileMode', 'opening_balance')"
+                                        class="text-left p-3.5 rounded-2xl border-2 transition-all cursor-pointer {{ $reconcileMode === 'opening_balance' ? 'border-teal-500 bg-teal-50/50 shadow-xs' : 'border-slate-200 bg-white hover:border-slate-300' }}">
+                                        <span class="text-xs font-black text-slate-900 block">Adjust Opening Balance</span>
+                                        <p class="text-[11px] text-slate-500 mt-1">Updates initial balance without adding a transaction (best for pre-tracking gaps).</p>
+                                    </button>
+                                </div>
+                            </div>
+
+                            @if($reconcileMode === 'adjustment')
+                                <div class="space-y-3 pt-1">
+                                    <div class="space-y-1.5">
+                                        <label class="text-xs font-bold text-slate-500 uppercase tracking-wider ml-1">Adjustment Description</label>
+                                        <input type="text" wire:model="reconcileDescription"
+                                            placeholder="Balance Reconciliation Adjustment"
+                                            class="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-semibold text-slate-800 focus:bg-white focus:ring-4 focus:ring-teal-50 focus:border-teal-500 transition-all">
+                                        @error('reconcileDescription') <span class="text-rose-500 text-xs font-bold ml-1">{{ $message }}</span> @enderror
+                                    </div>
+
+                                    <label class="flex items-start gap-3 p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 cursor-pointer hover:bg-slate-100/60 transition-colors">
+                                        <input type="checkbox" wire:model="reconcileExcludeFromStats"
+                                            class="mt-0.5 rounded border-slate-300 text-teal-600 focus:ring-teal-500">
+                                        <div>
+                                            <span class="text-xs font-bold text-slate-800 block">Exclude from Spending / Income Stats &amp; Budgets</span>
+                                            <span class="text-[11px] text-slate-500 block mt-0.5">Recommended — aligns your bank balance cleanly without inflating your monthly expense or income charts.</span>
+                                        </div>
+                                    </label>
+                                </div>
+                            @endif
+                        @endif
+                    @endif
+
+                    <div class="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
+                        <button type="button" wire:click="closeReconcile"
+                            class="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-sm font-bold transition-all cursor-pointer">
+                            Cancel
+                        </button>
+                        <button type="submit"
+                            class="px-6 py-2.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-sm font-bold shadow-md shadow-teal-100 transition-all cursor-pointer">
+                            {{ $recIsMatched ? 'Mark as Reconciled' : 'Align & Reconcile' }}
+                        </button>
+                    </div>
+                </form>
             </div>
         </div>
         @endteleport

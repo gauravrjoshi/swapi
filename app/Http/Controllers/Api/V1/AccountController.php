@@ -128,4 +128,72 @@ class AccountController extends Controller
             'message' => 'Account deleted successfully.',
         ]);
     }
+
+    /**
+     * Get ledger health & balance as of a date for an account.
+     */
+    public function ledgerSummary(Request $request, Account $account, \App\Services\TransactionService $transactionService)
+    {
+        if (!$account->isOwnedBy($request->user()->id) && !$request->user()->is_admin) {
+            abort(403, 'Unauthorized.');
+        }
+
+        $validated = $request->validate([
+            'as_of_date' => 'nullable|date_format:Y-m-d',
+        ]);
+
+        return response()->json(
+            $transactionService->getAccountLedgerSummary($account->id, $validated['as_of_date'] ?? null)
+        );
+    }
+
+    /**
+     * Recalculate chronological running balances (and optionally sync balance from initial_balance).
+     */
+    public function recalculate(Request $request, Account $account, \App\Services\TransactionService $transactionService)
+    {
+        if (!$account->isOwnedBy($request->user()->id) && !$request->user()->is_admin) {
+            abort(403, 'Unauthorized.');
+        }
+
+        $syncBalance = $request->boolean('sync_balance', false);
+        $result = $transactionService->recalculateAccountLedger($account->id, $syncBalance);
+
+        return response()->json([
+            'success' => true,
+            'account' => $account->fresh(['user', 'holders']),
+            'ledger' => $result,
+        ]);
+    }
+
+    /**
+     * Reconcile an account to match its real bank/statement balance.
+     */
+    public function reconcile(Request $request, Account $account, \App\Services\TransactionService $transactionService)
+    {
+        if (!$account->isOwnedBy($request->user()->id) && !$request->user()->is_admin) {
+            abort(403, 'Unauthorized.');
+        }
+
+        $validated = $request->validate([
+            'actual_balance' => 'required|numeric',
+            'mode' => 'nullable|in:adjustment,opening_balance',
+            'date' => 'nullable|date_format:Y-m-d',
+            'description' => 'nullable|string|max:255',
+            'exclude_from_stats' => 'nullable|boolean',
+        ]);
+
+        $result = $transactionService->reconcileAccount($account, (float) $validated['actual_balance'], [
+            'mode' => $validated['mode'] ?? 'adjustment',
+            'date' => $validated['date'] ?? now()->toDateString(),
+            'description' => $validated['description'] ?? 'Balance Reconciliation Adjustment',
+            'exclude_from_stats' => $validated['exclude_from_stats'] ?? true,
+            'user_id' => $request->user()->id,
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'result' => $result,
+        ]);
+    }
 }

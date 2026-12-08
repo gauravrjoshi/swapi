@@ -39,11 +39,13 @@ class Account extends Model
         'remarks',
         'account_type',
         'include_in_net_worth',
+        'last_reconciled_at',
         'meta',
     ];
 
     protected $casts = [
         'include_in_net_worth' => 'boolean',
+        'last_reconciled_at' => 'datetime',
         'meta' => 'array',
     ];
 

@@ -66,6 +66,9 @@ Route::prefix('v1')->group(function () {
         Route::delete('budgets/{id}', [\App\Http\Controllers\Api\V1\BudgetController::class, 'destroy']);
 
         // Account Routes
+        Route::get('accounts/{account}/ledger-summary', [\App\Http\Controllers\Api\V1\AccountController::class, 'ledgerSummary']);
+        Route::post('accounts/{account}/recalculate', [\App\Http\Controllers\Api\V1\AccountController::class, 'recalculate']);
+        Route::post('accounts/{account}/reconcile', [\App\Http\Controllers\Api\V1\AccountController::class, 'reconcile']);
         Route::apiResource('accounts', \App\Http\Controllers\Api\V1\AccountController::class);
 
         // Task Reminder Routes (Nested)
