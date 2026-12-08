@@ -32,7 +32,18 @@ Route::middleware(['auth'])->group(function () {
         }
 
         if ($request->type) {
-            $query->where('type', $request->type);
+            if ($request->type === 'transfer') {
+                $query->where(function ($q) {
+                    $q->where('type', 'transfer')
+                        ->orWhere(function ($lq) {
+                            $lq->whereNotNull('from_account_id')
+                                ->whereNotNull('to_account_id');
+                        })
+                        ->orWhere('ref_no', 'like', 'trf_%');
+                });
+            } else {
+                $query->where('type', $request->type);
+            }
         }
 
         $canViewAllTransactions = auth()->user()->canViewAllTransactions();

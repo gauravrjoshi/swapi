@@ -532,7 +532,18 @@ class TransactionService
         }
 
         if (!empty($filters['type'])) {
-            $query->where('type', $filters['type']);
+            if ($filters['type'] === 'transfer') {
+                $query->where(function ($q) {
+                    $q->where('type', 'transfer')
+                        ->orWhere(function ($lq) {
+                            $lq->whereNotNull('from_account_id')
+                                ->whereNotNull('to_account_id');
+                        })
+                        ->orWhere('ref_no', 'like', 'trf_%');
+                });
+            } else {
+                $query->where('type', $filters['type']);
+            }
         }
 
         if (!empty($filters['account_id'])) {
@@ -565,7 +576,7 @@ class TransactionService
 
     public function getTransactions(int $userId, array $filters = [], int $perPage = 10)
     {
-        $query = Transaction::with(['mainAccount', 'fromAccount', 'toAccount', 'user', 'media'])
+        $query = Transaction::with(['mainAccount', 'fromAccount.user', 'fromAccount.holders', 'toAccount.user', 'toAccount.holders', 'user', 'media'])
             ->orderBy('date', 'desc')
             ->orderBy('time', 'desc')
             ->orderBy('id', 'desc');

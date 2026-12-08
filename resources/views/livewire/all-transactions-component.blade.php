@@ -902,17 +902,42 @@ new class extends Component {
                                 @endif
                             </td>
                             <td class="px-6 py-5">
-                                <div class="flex items-center gap-2">
+                                @php
+                                    $hasLinkedTransferAccounts = $tx->from_account_id && $tx->to_account_id && $tx->fromAccount && $tx->toAccount;
+                                    $isLegacyFamilyTransfer = !$hasLinkedTransferAccounts && $tx->other_transaction_details && str_starts_with((string) $tx->ref_no, 'trf_');
+                                @endphp
+                                <div class="flex items-start gap-2">
                                     <div
-                                        class="h-2 w-2 rounded-full {{ $tx->type === 'credit' ? 'bg-emerald-500' : ($tx->type === 'debit' ? 'bg-rose-500' : 'bg-indigo-500') }}">
+                                        class="h-2 w-2 rounded-full mt-1 shrink-0 {{ $tx->type === 'credit' ? 'bg-emerald-500' : ($tx->type === 'debit' ? 'bg-rose-500' : 'bg-indigo-500') }}">
                                     </div>
-                                    <span class="text-xs font-bold text-slate-600">
-                                        @if($tx->type === 'transfer')
-                                            {{ $tx->fromAccount?->name }} &rarr; {{ $tx->toAccount?->name }}
-                                        @else
-                                            {{ $tx->mainAccount?->name ?? 'Default' }}
+                                    <div class="min-w-0">
+                                        <span class="text-xs font-bold text-slate-600 block">
+                                            @if($tx->type === 'transfer' || $hasLinkedTransferAccounts)
+                                                {{ $tx->fromAccount?->name }} &rarr; {{ $tx->toAccount?->name }}
+                                            @elseif($isLegacyFamilyTransfer)
+                                                @if($tx->type === 'credit')
+                                                    {{ $tx->other_transaction_details }} &rarr; {{ $tx->mainAccount?->name ?? 'Default' }}
+                                                @else
+                                                    {{ $tx->mainAccount?->name ?? 'Default' }} &rarr; {{ $tx->other_transaction_details }}
+                                                @endif
+                                            @else
+                                                {{ $tx->mainAccount?->name ?? 'Default' }}
+                                            @endif
+                                        </span>
+                                        @if($hasLinkedTransferAccounts && $tx->type !== 'transfer')
+                                            <span class="text-[10px] font-semibold text-indigo-500 block mt-0.5">
+                                                @if($tx->type === 'credit')
+                                                    From {{ $tx->fromAccount->holder_names }}
+                                                @else
+                                                    To {{ $tx->toAccount->holder_names }}
+                                                @endif
+                                            </span>
+                                        @elseif($isLegacyFamilyTransfer)
+                                            <span class="text-[10px] font-semibold text-indigo-500 block mt-0.5">
+                                                Family Transfer
+                                            </span>
                                         @endif
-                                    </span>
+                                    </div>
                                 </div>
                             </td>
                             <td class="px-6 py-5 text-right whitespace-nowrap">

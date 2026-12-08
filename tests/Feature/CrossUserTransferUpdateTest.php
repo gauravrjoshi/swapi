@@ -199,6 +199,21 @@ class CrossUserTransferUpdateTest extends TestCase
         $this->assertEquals($transferTag->id, $debitById->tag_id);
         $this->assertEquals('Transfer', $creditById->tag);
         $this->assertEquals($transferTag->id, $creditById->tag_id);
+
+        // 3. Family transfer shows Source -> Destination and counterparty holder on /transactions, and appears under Transfer type filter
+        $this->actingAs($gaurav);
+        Volt::test('all-transactions-component')
+            ->set('typeFilter', 'transfer')
+            ->assertSee('Monthly Rent Transfer')
+            ->assertSee('IDFC &rarr; P&amp;S', false)
+            ->assertSee('To Latika');
+
+        $this->actingAs($latika);
+        Volt::test('all-transactions-component')
+            ->set('typeFilter', 'transfer')
+            ->assertSee('Monthly Rent Transfer')
+            ->assertSee('IDFC &rarr; P&amp;S', false)
+            ->assertSee('From Gaurav');
     }
 
     public function test_transaction_form_auto_selects_transfer_type_for_transfer_category_and_redirects_to_transactions()
